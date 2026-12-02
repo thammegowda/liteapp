@@ -248,6 +248,30 @@ Result<Text> Workspace::read(std::string_view path) const {
     return Text{std::move(content), modified_ns(info)};
 }
 
+Result<std::string> Workspace::read_bytes(std::string_view path, std::size_t max_bytes, std::stop_token stop) const {
+    if (!max_bytes) return invalid("max_bytes must be positive");
+    auto parts = components(path, false, state_->options.temporary_prefix);
+    if (!parts) return std::unexpected(parts.error());
+    auto opened = state_->open_file(*parts);
+    if (!opened) return std::unexpected(opened.error());
+    auto& [file, info] = *opened;
+    if (info.st_size < 0 || static_cast<std::uintmax_t>(info.st_size) > max_bytes)
+        return failure("too_large", "file is larger than " + std::to_string(max_bytes) + " bytes");
+    std::string content;
+    content.reserve(static_cast<std::size_t>(info.st_size));
+    std::array<char, 65536> buffer{};
+    for (;;) {
+        if (stop.stop_requested()) return cancelled();
+        const auto count = ::read(file.get(), buffer.data(), buffer.size());
+        if (count < 0 && errno == EINTR) continue;
+        if (count < 0) return io_error("read file");
+        if (count == 0) break;
+        content.append(buffer.data(), static_cast<std::size_t>(count));
+        if (content.size() > max_bytes) return failure("too_large", "file grew while reading");
+    }
+    return content;
+}
+
 Result<Page> Workspace::read_page(
     std::string_view path,
     std::uint64_t offset,
@@ -428,6 +452,9 @@ Result<std::vector<Entry>> Workspace::list(std::string_view) const {
     return failure("unsupported", "workspaces require POSIX");
 }
 Result<Text> Workspace::read(std::string_view) const { return failure("unsupported", "workspaces require POSIX"); }
+Result<std::string> Workspace::read_bytes(std::string_view, std::size_t, std::stop_token) const {
+    return failure("unsupported", "workspaces require POSIX");
+}
 Result<Page> Workspace::read_page(std::string_view, std::uint64_t, std::size_t, std::stop_token) const {
     return failure("unsupported", "workspaces require POSIX");
 }

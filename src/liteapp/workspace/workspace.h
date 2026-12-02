@@ -70,6 +70,9 @@ public:
     [[nodiscard]] Result<std::vector<Entry>> list(std::string_view path) const;
     // A whole UTF-8 text file up to max_file_bytes.
     [[nodiscard]] Result<Text> read(std::string_view path) const;
+    // Raw bytes of a regular file up to max_bytes (for binary assets such as images).
+    [[nodiscard]] Result<std::string> read_bytes(std::string_view path, std::size_t max_bytes,
+                                                 std::stop_token stop = {}) const;
     // Up to max_bytes of UTF-8 text starting at a byte offset, ending on a character boundary.
     [[nodiscard]] Result<Page> read_page(
         std::string_view path,

@@ -36,6 +36,21 @@ Result<void> Jobs::stop(std::int64_t) { return unsupported(); }
 Result<std::vector<JobOutput>> Jobs::list() { return unsupported(); }
 void Jobs::close_all() {}
 
+bool Jobs::yield() noexcept {
+    if (foreground_waits_.load(std::memory_order_acquire) == 0) return false;
+    yield_generation_.fetch_add(1, std::memory_order_acq_rel);
+    return true;
+}
+
+std::uint64_t Jobs::yield_generation() const noexcept { return yield_generation_.load(std::memory_order_acquire); }
+
+std::uint64_t Jobs::begin_foreground_wait() noexcept {
+    foreground_waits_.fetch_add(1, std::memory_order_acq_rel);
+    return yield_generation_.load(std::memory_order_acquire);
+}
+
+void Jobs::end_foreground_wait() noexcept { foreground_waits_.fetch_sub(1, std::memory_order_acq_rel); }
+
 } // namespace liteapp::workspace
 
 #if defined(__unix__) || defined(__APPLE__)
@@ -53,7 +68,7 @@ std::unexpected<Error> io_error(std::string operation) {
 
 class PosixJobs final : public Jobs {
 public:
-    static Result<std::unique_ptr<Jobs>> create(const std::filesystem::path& directory);
+    static Result<std::unique_ptr<Jobs>> create(const std::filesystem::path& directory, JobOptions options);
     ~PosixJobs() override;
 
     Result<std::int64_t> start(const std::vector<std::string>& arguments, bool interactive) override;
@@ -72,37 +87,97 @@ private:
         posix::FileDescriptor input;
         std::filesystem::path path;
         std::optional<int> exit_code;
+        bool log_limit{false};
+        std::uint64_t exit_order{0};
     };
 
+    Result<std::uint64_t> log_size(const Job& job) const;
+    Result<void> kill_group(Job& job);
     Result<void> refresh(Job& job);
+    void prune_exited(std::int64_t keep_id = 0);
 
+    JobOptions options_;
     posix::FileDescriptor directory_;
     std::filesystem::path logs_;
     std::map<std::int64_t, Job> jobs_;
     std::int64_t next_id_{0};
+    std::uint64_t next_exit_order_{0};
     std::mutex mutex_;
 };
+
+Result<std::uint64_t> PosixJobs::log_size(const Job& job) const {
+    struct stat info{};
+    if (::fstat(job.log.get(), &info) < 0) return io_error("stat job log");
+    return static_cast<std::uint64_t>(std::max<off_t>(info.st_size, 0));
+}
+
+Result<void> PosixJobs::kill_group(Job& job) {
+    if (::kill(-job.pid, SIGKILL) < 0 && errno != ESRCH) return io_error("stop job");
+    if (::kill(job.pid, SIGKILL) < 0 && errno != ESRCH) return io_error("stop job leader");
+    int status = 0;
+    while (::waitpid(job.pid, &status, 0) < 0) {
+        if (errno != EINTR) return io_error("reap job");
+    }
+    job.exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+    job.exit_order = ++next_exit_order_;
+    job.input.reset();
+    return {};
+}
 
 Result<void> PosixJobs::refresh(Job& job) {
     if (job.exit_code) return {};
     siginfo_t info{};
     if (::waitid(P_PID, static_cast<id_t>(job.pid), &info, WEXITED | WNOHANG | WNOWAIT) < 0)
         return io_error("inspect command");
-    if (!info.si_pid) return {};
-    // The unreaped leader reserves the process-group ID until descendants have been stopped.
-    // macOS may report EPERM when the only remaining group member is the exited leader.
-    if (::kill(-job.pid, SIGKILL) < 0 && errno != ESRCH && errno != EPERM) return io_error("stop command descendants");
-    int status = 0;
-    while (::waitpid(job.pid, &status, 0) < 0) {
-        if (errno != EINTR) return io_error("reap command");
+    if (info.si_pid) {
+        // The unreaped leader reserves the process-group ID until descendants have been stopped.
+        // macOS may report EPERM when the only remaining group member is the exited leader.
+        if (::kill(-job.pid, SIGKILL) < 0 && errno != ESRCH && errno != EPERM)
+            return io_error("stop command descendants");
+        int status = 0;
+        while (::waitpid(job.pid, &status, 0) < 0) {
+            if (errno != EINTR) return io_error("reap command");
+        }
+        job.exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+        job.exit_order = ++next_exit_order_;
+        job.input.reset();
+        return {};
     }
-    job.exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
-    job.input.reset();
+    auto size = log_size(job);
+    if (!size) return std::unexpected(size.error());
+    if (*size > options_.max_log_bytes) {
+        job.log_limit = true;
+        return kill_group(job);
+    }
     return {};
 }
 
-Result<std::unique_ptr<Jobs>> PosixJobs::create(const std::filesystem::path& directory) {
+void PosixJobs::prune_exited(std::int64_t keep_id) {
+    std::vector<std::pair<std::uint64_t, std::int64_t>> exited;
+    for (const auto& [id, job] : jobs_) {
+        if (job.exit_code) exited.emplace_back(job.exit_order, id);
+    }
+    if (exited.size() <= options_.max_exited_jobs) return;
+    std::ranges::sort(exited);
+    std::size_t to_remove = exited.size() - options_.max_exited_jobs;
+    for (const auto& [order, id] : exited) {
+        (void)order;
+        if (!to_remove) break;
+        if (id == keep_id) continue;
+        const auto found = jobs_.find(id);
+        if (found != jobs_.end()) {
+            ::unlink(found->second.path.c_str());
+            jobs_.erase(found);
+            --to_remove;
+        }
+    }
+}
+
+Result<std::unique_ptr<Jobs>> PosixJobs::create(const std::filesystem::path& directory, JobOptions options) {
+    if (!options.max_running_jobs || !options.max_log_bytes || options.stop_grace.count() < 0)
+        return failure("invalid", "job options must have positive running/log limits and non-negative stop grace");
     auto jobs = std::make_unique<PosixJobs>();
+    jobs->options_ = options;
     jobs->directory_ =
         posix::FileDescriptor(::open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
     if (!jobs->directory_) return io_error("open job directory");
@@ -122,6 +197,25 @@ PosixJobs::~PosixJobs() {
 
 void PosixJobs::close_all() {
     const std::lock_guard lock(mutex_);
+    std::vector<pid_t> active;
+    for (auto& [id, job] : jobs_) {
+        (void)id;
+        if (!job.exit_code) {
+            ::kill(-job.pid, SIGTERM);
+            active.push_back(job.pid);
+        }
+    }
+    if (!active.empty() && options_.stop_grace.count() > 0) {
+        const auto grace = std::min(options_.stop_grace, std::chrono::milliseconds(500));
+        const auto deadline = std::chrono::steady_clock::now() + grace;
+        while (!active.empty() && std::chrono::steady_clock::now() < deadline) {
+            std::erase_if(active, [](pid_t pid) {
+                int status = 0;
+                return ::waitpid(pid, &status, WNOHANG) != 0;
+            });
+            if (!active.empty()) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+    }
     for (auto& [id, job] : jobs_) {
         (void)id;
         if (!job.exit_code) {
@@ -146,7 +240,9 @@ Result<std::int64_t> PosixJobs::start(const std::vector<std::string>& arguments,
         if (auto result = refresh(job); !result) return std::unexpected(result.error());
         if (!job.exit_code) ++running;
     }
-    if (running >= 64) return failure("invalid", "job limit reached (64 running jobs)");
+    prune_exited();
+    if (running >= options_.max_running_jobs)
+        return failure("invalid", "job limit reached (" + std::to_string(options_.max_running_jobs) + " running jobs)");
     const auto id = ++next_id_;
     const auto path = logs_ / (std::to_string(id) + ".log");
     posix::FileDescriptor log(::open(path.c_str(), O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600));
@@ -214,12 +310,11 @@ Result<JobOutput> PosixJobs::output(std::int64_t id, std::uint64_t offset, std::
             if (found == jobs_.end()) return failure("invalid", "unknown job");
             auto& job = found->second;
             if (auto result = refresh(job); !result) return std::unexpected(result.error());
-            struct stat info{};
-            if (::fstat(job.log.get(), &info) < 0) return io_error("stat job log");
-            const auto size = static_cast<std::uint64_t>(info.st_size);
-            if (offset > size) return failure("invalid", "job output offset is past the end");
-            if (offset < size || job.exit_code || std::chrono::steady_clock::now() >= deadline) {
-                std::string text(std::min<std::uint64_t>(max_bytes, size - offset), '\0');
+            auto size = log_size(job);
+            if (!size) return std::unexpected(size.error());
+            if (offset > *size) return failure("invalid", "job output offset is past the end");
+            if (offset < *size || job.exit_code || std::chrono::steady_clock::now() >= deadline) {
+                std::string text(std::min<std::uint64_t>(max_bytes, *size - offset), '\0');
                 if (!text.empty()) {
                     ssize_t count;
                     do {
@@ -229,7 +324,10 @@ Result<JobOutput> PosixJobs::output(std::int64_t id, std::uint64_t offset, std::
                     text.resize(static_cast<std::size_t>(count));
                 }
                 const auto next_offset = offset + text.size();
-                return JobOutput{id, job.arguments, std::move(text), next_offset, size, job.path, job.exit_code};
+                JobOutput result{id,    job.arguments, std::move(text), next_offset,
+                                 *size, job.path,      job.exit_code,   job.log_limit};
+                prune_exited(id);
+                return result;
             }
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(25));
@@ -261,33 +359,56 @@ Result<void> PosixJobs::stop(std::int64_t id) {
     auto& job = found->second;
     if (auto result = refresh(job); !result) return result;
     if (job.exit_code) return failure("closed", "job has already exited");
-    if (::kill(-job.pid, SIGKILL) < 0 && errno != ESRCH) return io_error("stop job");
-    if (::kill(job.pid, SIGKILL) < 0 && errno != ESRCH) return io_error("stop job leader");
-    int status = 0;
-    while (::waitpid(job.pid, &status, 0) < 0) {
-        if (errno != EINTR) return io_error("reap job");
+    // Give servers a brief SIGTERM grace period to release ports and lock files before SIGKILL.
+    if (options_.stop_grace.count() > 0) {
+        if (::kill(-job.pid, SIGTERM) < 0 && errno != ESRCH && errno != EPERM) return io_error("stop job");
+        const auto deadline = std::chrono::steady_clock::now() + options_.stop_grace;
+        for (;;) {
+            siginfo_t info{};
+            if (::waitid(P_PID, static_cast<id_t>(job.pid), &info, WEXITED | WNOHANG | WNOWAIT) < 0)
+                return io_error("inspect job");
+            if (info.si_pid) {
+                if (::kill(-job.pid, SIGKILL) < 0 && errno != ESRCH && errno != EPERM)
+                    return io_error("stop job descendants");
+                int status = 0;
+                while (::waitpid(job.pid, &status, 0) < 0) {
+                    if (errno != EINTR) return io_error("reap job");
+                }
+                job.exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+                job.exit_order = ++next_exit_order_;
+                job.input.reset();
+                prune_exited(id);
+                return {};
+            }
+            if (std::chrono::steady_clock::now() >= deadline) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
     }
-    job.exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
-    job.input.reset();
-    return {};
+    auto killed = kill_group(job);
+    if (killed) prune_exited(id);
+    return killed;
 }
 
 Result<std::vector<JobOutput>> PosixJobs::list() {
     const std::lock_guard lock(mutex_);
-    std::vector<JobOutput> result;
     for (auto& [id, job] : jobs_) {
+        (void)id;
         if (auto refreshed = refresh(job); !refreshed) return std::unexpected(refreshed.error());
-        struct stat info{};
-        if (::fstat(job.log.get(), &info) < 0) return io_error("stat job log");
-        result.push_back({id, job.arguments, {}, 0, static_cast<std::uint64_t>(info.st_size), job.path, job.exit_code});
+    }
+    prune_exited();
+    std::vector<JobOutput> result;
+    for (const auto& [id, job] : jobs_) {
+        auto size = log_size(job);
+        if (!size) return std::unexpected(size.error());
+        result.push_back({id, job.arguments, {}, 0, *size, job.path, job.exit_code, job.log_limit});
     }
     return result;
 }
 
 } // namespace
 
-Result<std::unique_ptr<Jobs>> Jobs::open(const std::filesystem::path& directory) {
-    return PosixJobs::create(directory);
+Result<std::unique_ptr<Jobs>> Jobs::open(const std::filesystem::path& directory, JobOptions options) {
+    return PosixJobs::create(directory, options);
 }
 
 } // namespace liteapp::workspace
@@ -296,7 +417,7 @@ Result<std::unique_ptr<Jobs>> Jobs::open(const std::filesystem::path& directory)
 
 namespace liteapp::workspace {
 
-Result<std::unique_ptr<Jobs>> Jobs::open(const std::filesystem::path&) { return std::make_unique<Jobs>(); }
+Result<std::unique_ptr<Jobs>> Jobs::open(const std::filesystem::path&, JobOptions) { return std::make_unique<Jobs>(); }
 
 } // namespace liteapp::workspace
 
