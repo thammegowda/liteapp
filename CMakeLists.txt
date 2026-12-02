@@ -83,7 +83,6 @@ target_link_libraries(liteapp_sqlite PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
 
 add_library(liteapp_core
     src/liteapp/core/base64.cpp
-    src/liteapp/core/child_groups.cpp
     src/liteapp/core/random.cpp
     src/liteapp/core/sha256.cpp
 )
@@ -95,6 +94,14 @@ elseif(APPLE)
     target_link_libraries(liteapp_core PRIVATE "-framework Security")
 endif()
 liteapp_harden(liteapp_core)
+
+# Child processes: background jobs with private logs, and a signal-safe registry that kills child process groups on
+# forced exits (POSIX; other platforms build stubs that report "unsupported").
+add_library(liteapp_process src/liteapp/process/child_groups.cpp src/liteapp/process/jobs.cpp)
+add_library(liteapp::process ALIAS liteapp_process)
+target_include_directories(liteapp_process PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(liteapp_process PUBLIC liteapp::core PRIVATE Threads::Threads)
+liteapp_harden(liteapp_process)
 
 add_library(liteapp_db src/liteapp/db/database.cpp)
 add_library(liteapp::db ALIAS liteapp_db)
@@ -180,7 +187,7 @@ if(NOT ANDROID)
     add_library(liteapp_app src/liteapp/app/desktop.cpp)
     add_library(liteapp::app ALIAS liteapp_app)
     target_include_directories(liteapp_app PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
-    target_link_libraries(liteapp_app PUBLIC liteapp::core liteapp::http liteapp::platform)
+    target_link_libraries(liteapp_app PUBLIC liteapp::core liteapp::http liteapp::platform PRIVATE liteapp::process)
     liteapp_harden(liteapp_app)
 endif()
 
@@ -199,7 +206,6 @@ liteapp_harden(liteapp_service)
 # platforms build stubs that report "unsupported").
 if(NOT ANDROID)
     add_library(liteapp_workspace
-        src/liteapp/workspace/jobs.cpp
         src/liteapp/workspace/git.cpp
         src/liteapp/workspace/services.cpp
         src/liteapp/workspace/terminal.cpp
@@ -207,7 +213,7 @@ if(NOT ANDROID)
     )
     add_library(liteapp::workspace ALIAS liteapp_workspace)
     target_include_directories(liteapp_workspace PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
-    target_link_libraries(liteapp_workspace PUBLIC liteapp::core liteapp::service PRIVATE Threads::Threads)
+    target_link_libraries(liteapp_workspace PUBLIC liteapp::core liteapp::service PRIVATE liteapp::process Threads::Threads)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         target_link_libraries(liteapp_workspace PRIVATE util)
     endif()

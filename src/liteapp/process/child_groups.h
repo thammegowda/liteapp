@@ -3,7 +3,7 @@
 #include <cstdint>
 #include <optional>
 
-namespace liteapp {
+namespace liteapp::process {
 
 // Process groups of child commands that must not outlive this process. Normal shutdown stops them through their
 // owners' destructors; kill_child_groups() covers exits that skip destructors (a second Ctrl-C, a fatal signal).
@@ -17,7 +17,7 @@ void kill_child_groups() noexcept;
 // then dies from the same signal. Signals the application already handles are left alone.
 void kill_child_groups_on_fatal_signals() noexcept;
 
-// An identifier for when a process started, used to tell a live process from a later one that reused its PID.
-std::optional<std::uint64_t> process_start_time(int pid) noexcept;
+// When a process started, to tell a live process from a later one that reused its PID.
+std::optional<std::uint64_t> start_time(int pid) noexcept;
 
-} // namespace liteapp
+} // namespace liteapp::process

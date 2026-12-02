@@ -1,5 +1,5 @@
 #include "liteapp/app/desktop.h"
-#include "liteapp/core/child_groups.h"
+#include "liteapp/process/child_groups.h"
 
 #include <atomic>
 #include <optional>
@@ -94,7 +94,7 @@ private:
                 if (cancelled_) break;
                 // A second signal exits at once; still stop child process groups, which destructors would have.
                 if (stopping) {
-                    liteapp::kill_child_groups();
+                    process::kill_child_groups();
                     ::_exit(128 + received);
                 }
                 stopping = true;

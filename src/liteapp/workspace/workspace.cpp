@@ -20,6 +20,7 @@
 #include <unistd.h>
 #define LITEAPP_WORKSPACE_POSIX 1
 #include "liteapp/core/posix.h"
+#include "liteapp/process/child_groups.h"
 #endif
 
 namespace liteapp::workspace {
@@ -411,6 +412,7 @@ Result<CommandResult> Workspace::execute(const std::vector<std::string>& argumen
         ::_exit(127);
     }
     ::setpgid(pid, pid);
+    process::register_child_group(pid);
     write_end = Fd();
     CommandResult result;
     bool stopped = false;
@@ -435,12 +437,17 @@ Result<CommandResult> Workspace::execute(const std::vector<std::string>& argumen
         result.output.append(buffer.data(), std::min(room, static_cast<std::size_t>(count)));
         result.truncated = result.truncated || static_cast<std::size_t>(count) > room;
     }
-    // Kill the whole process group so background children do not outlive a finished or stopped call.
+    // Kill the whole process group so background children do not outlive a finished or stopped call. The unreaped
+    // leader reserves the group ID, so the group is killed and unregistered before the reap.
     if (result.timed_out || stopped) ::kill(-pid, SIGKILL);
+    siginfo_t exited{};
+    while (::waitid(P_PID, static_cast<id_t>(pid), &exited, WEXITED | WNOWAIT) < 0)
+        if (errno != EINTR) return io_error("wait for command");
+    ::kill(-pid, SIGKILL);
+    process::unregister_child_group(pid);
     int status = 0;
     while (::waitpid(pid, &status, 0) < 0)
         if (errno != EINTR) return io_error("wait for command");
-    if (!result.timed_out && !stopped) ::kill(-pid, SIGKILL);
     if (stopped) return cancelled();
     result.exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
     return result;

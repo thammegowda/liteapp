@@ -1,4 +1,4 @@
-#include "liteapp/workspace/jobs.h"
+#include "liteapp/process/jobs.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -11,7 +11,7 @@
 #include <utility>
 
 #if defined(__unix__) || defined(__APPLE__)
-#include "liteapp/core/child_groups.h"
+#include "liteapp/process/child_groups.h"
 #include "liteapp/core/posix.h"
 
 #include <dirent.h>
@@ -21,25 +21,25 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+extern char** environ;
 #endif
 
-namespace liteapp::workspace {
+namespace liteapp::process {
 namespace {
 
 std::unexpected<Error> unsupported() { return std::unexpected(Error{"unsupported", "jobs require POSIX"}); }
 
 } // namespace
 
-Result<std::int64_t> Jobs::start(const std::vector<std::string>&, bool) { return unsupported(); }
-Result<JobOutput> Jobs::output(std::int64_t, std::uint64_t, std::size_t, std::chrono::milliseconds, std::stop_token) {
-    return unsupported();
-}
-Result<void> Jobs::input(std::int64_t, std::string_view) { return unsupported(); }
-Result<void> Jobs::stop(std::int64_t) { return unsupported(); }
-Result<std::vector<JobOutput>> Jobs::list() { return unsupported(); }
-void Jobs::close_all() {}
+Result<JobId> Jobs::start(const JobSpec&) { return unsupported(); }
+Result<JobOutput> Jobs::read_output(JobId, ReadOptions, std::stop_token) { return unsupported(); }
+Result<void> Jobs::write_input(JobId, std::string_view) { return unsupported(); }
+Result<void> Jobs::stop(JobId) { return unsupported(); }
+Result<std::vector<JobStatus>> Jobs::list() { return unsupported(); }
+void Jobs::stop_all() {}
 
-bool Jobs::yield() noexcept {
+bool Jobs::yield_foreground() noexcept {
     if (foreground_waits_.load(std::memory_order_acquire) == 0) return false;
     yield_generation_.fetch_add(1, std::memory_order_acq_rel);
     return true;
@@ -54,11 +54,11 @@ std::uint64_t Jobs::begin_foreground_wait() noexcept {
 
 void Jobs::end_foreground_wait() noexcept { foreground_waits_.fetch_sub(1, std::memory_order_acq_rel); }
 
-} // namespace liteapp::workspace
+} // namespace liteapp::process
 
 #if defined(__unix__) || defined(__APPLE__)
 
-namespace liteapp::workspace {
+namespace liteapp::process {
 namespace {
 
 std::unexpected<Error> failure(std::string code, std::string message) {
@@ -73,7 +73,7 @@ constexpr std::string_view LOG_DIRECTORY_PREFIX = "liteapp-jobs-";
 
 // "<pid> <start time>": identifies a live process even after its PID could have been reused.
 std::string process_record(pid_t pid) {
-    const auto started = process_start_time(pid);
+    const auto started = start_time(pid);
     return std::to_string(pid) + ' ' + (started ? std::to_string(*started) : std::string("0")) + '\n';
 }
 
@@ -91,7 +91,7 @@ std::optional<pid_t> live_process(int directory, const char* name) {
     long long pid = 0;
     unsigned long long started = 0;
     if (std::sscanf(text, "%lld %llu", &pid, &started) != 2 || pid <= 1 || !started) return std::nullopt;
-    const auto now = process_start_time(static_cast<int>(pid));
+    const auto now = start_time(static_cast<int>(pid));
     if (!now || *now != started) return std::nullopt;
     return static_cast<pid_t>(pid);
 }
@@ -134,13 +134,12 @@ public:
     static Result<std::unique_ptr<Jobs>> create(const std::filesystem::path& directory, JobOptions options);
     ~PosixJobs() override;
 
-    Result<std::int64_t> start(const std::vector<std::string>& arguments, bool interactive) override;
-    Result<JobOutput> output(std::int64_t id, std::uint64_t offset, std::size_t max_bytes,
-                             std::chrono::milliseconds wait, std::stop_token stop) override;
-    Result<void> input(std::int64_t id, std::string_view text) override;
-    Result<void> stop(std::int64_t id) override;
-    Result<std::vector<JobOutput>> list() override;
-    void close_all() override;
+    Result<JobId> start(const JobSpec& spec) override;
+    Result<JobOutput> read_output(JobId id, ReadOptions options, std::stop_token stop) override;
+    Result<void> write_input(JobId id, std::string_view text) override;
+    Result<void> stop(JobId id) override;
+    Result<std::vector<JobStatus>> list() override;
+    void stop_all() override;
 
 private:
     struct Job {
@@ -155,17 +154,18 @@ private:
     };
 
     Result<std::uint64_t> log_size(const Job& job) const;
+    Result<JobStatus> status(JobId id, const Job& job) const;
     static bool leader_exited(const Job& job);
     Result<void> reap(Job& job);
     std::filesystem::path record_path(const Job& job) const;
     Result<void> refresh(Job& job);
-    void prune_exited(std::int64_t keep_id = 0);
+    void prune_exited(JobId keep_id = 0);
 
     JobOptions options_;
     posix::FileDescriptor directory_;
     std::filesystem::path logs_;
-    std::map<std::int64_t, Job> jobs_;
-    std::int64_t next_id_{0};
+    std::map<JobId, Job> jobs_;
+    JobId next_id_{0};
     std::uint64_t next_exit_order_{0};
     std::mutex mutex_;
 };
@@ -174,6 +174,12 @@ Result<std::uint64_t> PosixJobs::log_size(const Job& job) const {
     struct stat info{};
     if (::fstat(job.log.get(), &info) < 0) return io_error("stat job log");
     return static_cast<std::uint64_t>(std::max<off_t>(info.st_size, 0));
+}
+
+Result<JobStatus> PosixJobs::status(JobId id, const Job& job) const {
+    auto size = log_size(job);
+    if (!size) return std::unexpected(size.error());
+    return JobStatus{id, job.arguments, job.exit_code, *size, job.path, job.log_limit};
 }
 
 bool PosixJobs::leader_exited(const Job& job) {
@@ -214,8 +220,8 @@ Result<void> PosixJobs::refresh(Job& job) {
     return {};
 }
 
-void PosixJobs::prune_exited(std::int64_t keep_id) {
-    std::vector<std::pair<std::uint64_t, std::int64_t>> exited;
+void PosixJobs::prune_exited(JobId keep_id) {
+    std::vector<std::pair<std::uint64_t, JobId>> exited;
     for (const auto& [id, job] : jobs_) {
         if (job.exit_code) exited.emplace_back(job.exit_order, id);
     }
@@ -258,14 +264,14 @@ Result<std::unique_ptr<Jobs>> PosixJobs::create(const std::filesystem::path& dir
 }
 
 PosixJobs::~PosixJobs() {
-    close_all();
+    stop_all();
     if (!logs_.empty()) {
         ::unlink((logs_ / "owner").c_str());
         ::rmdir(logs_.c_str());
     }
 }
 
-void PosixJobs::close_all() {
+void PosixJobs::stop_all() {
     const std::lock_guard lock(mutex_);
     bool running = false;
     for (auto& [id, job] : jobs_) {
@@ -290,10 +296,27 @@ void PosixJobs::close_all() {
     jobs_.clear();
 }
 
-Result<std::int64_t> PosixJobs::start(const std::vector<std::string>& arguments, bool interactive) {
+Result<JobId> PosixJobs::start(const JobSpec& spec) {
+    const auto& arguments = spec.arguments;
+    const auto has_nul = [](std::string_view text) { return text.find('\0') != std::string_view::npos; };
     if (arguments.empty() || arguments.front().empty()) return failure("invalid", "missing program");
-    for (const auto& argument : arguments)
-        if (argument.find('\0') != std::string::npos) return failure("invalid", "arguments must not contain NUL");
+    if (std::ranges::any_of(arguments, has_nul)) return failure("invalid", "arguments must not contain NUL");
+    if (has_nul(spec.directory.native())) return failure("invalid", "directory must not contain NUL");
+    for (const auto& [name, value] : spec.environment)
+        if (name.empty() || name.find('=') != std::string::npos || has_nul(name) || has_nul(value))
+            return failure("invalid", "environment names must be nonempty without '=' and values without NUL");
+    // Built before fork: the child may only call async-signal-safe functions, so it just swaps environ.
+    std::vector<std::string> environment;
+    for (auto** entry = environ; *entry; ++entry) {
+        const std::string_view text(*entry);
+        const auto name = text.substr(0, text.find('='));
+        if (std::ranges::none_of(spec.environment, [&](const auto& item) { return item.first == name; }))
+            environment.emplace_back(text);
+    }
+    for (const auto& [name, value] : spec.environment) environment.push_back(name + '=' + value);
+    std::vector<char*> envp;
+    for (auto& entry : environment) envp.push_back(entry.data());
+    envp.push_back(nullptr);
     const std::lock_guard lock(mutex_);
     std::size_t running = 0;
     for (auto& [id, job] : jobs_) {
@@ -310,7 +333,7 @@ Result<std::int64_t> PosixJobs::start(const std::vector<std::string>& arguments,
     if (!log) return io_error("create job log");
     posix::FileDescriptor input;
     posix::FileDescriptor child_input;
-    if (interactive) {
+    if (spec.interactive) {
         int sockets[2];
         if (::socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) < 0) {
             const auto saved = errno;
@@ -347,9 +370,12 @@ Result<std::int64_t> PosixJobs::start(const std::vector<std::string>& arguments,
     }
     if (pid == 0) {
         posix::reset_child_signals();
-        if (::setpgid(0, 0) < 0 || ::fchdir(directory_.get()) < 0 || ::dup2(child_input.get(), STDIN_FILENO) < 0 ||
-            ::dup2(log.get(), STDOUT_FILENO) < 0 || ::dup2(log.get(), STDERR_FILENO) < 0)
+        if (::setpgid(0, 0) < 0 || ::fchdir(directory_.get()) < 0 ||
+            (!spec.directory.empty() && ::chdir(spec.directory.c_str()) < 0) ||
+            ::dup2(child_input.get(), STDIN_FILENO) < 0 || ::dup2(log.get(), STDOUT_FILENO) < 0 ||
+            ::dup2(log.get(), STDERR_FILENO) < 0)
             ::_exit(126);
+        environ = envp.data();
         ::execvp(argv[0], argv.data());
         ::_exit(127);
     }
@@ -360,8 +386,8 @@ Result<std::int64_t> PosixJobs::start(const std::vector<std::string>& arguments,
     return id;
 }
 
-Result<JobOutput> PosixJobs::output(std::int64_t id, std::uint64_t offset, std::size_t max_bytes,
-                                    std::chrono::milliseconds wait, std::stop_token stop_token) {
+Result<JobOutput> PosixJobs::read_output(JobId id, ReadOptions options, std::stop_token stop_token) {
+    const auto [offset, max_bytes, wait] = options;
     if (!max_bytes || max_bytes > 65536 || wait.count() < 0 || wait > std::chrono::seconds(300))
         return failure("invalid", "invalid job output limit or wait");
     const auto deadline = std::chrono::steady_clock::now() + wait;
@@ -387,8 +413,8 @@ Result<JobOutput> PosixJobs::output(std::int64_t id, std::uint64_t offset, std::
                     text.resize(static_cast<std::size_t>(count));
                 }
                 const auto next_offset = offset + text.size();
-                JobOutput result{id,    job.arguments, std::move(text), next_offset,
-                                 *size, job.path,      job.exit_code,   job.log_limit};
+                JobOutput result{
+                    {id, job.arguments, job.exit_code, *size, job.path, job.log_limit}, std::move(text), next_offset};
                 prune_exited(id);
                 return result;
             }
@@ -397,7 +423,7 @@ Result<JobOutput> PosixJobs::output(std::int64_t id, std::uint64_t offset, std::
     }
 }
 
-Result<void> PosixJobs::input(std::int64_t id, std::string_view text) {
+Result<void> PosixJobs::write_input(JobId id, std::string_view text) {
     const std::lock_guard lock(mutex_);
     auto found = jobs_.find(id);
     if (found == jobs_.end()) return failure("invalid", "unknown job");
@@ -415,7 +441,7 @@ Result<void> PosixJobs::input(std::int64_t id, std::string_view text) {
     return {};
 }
 
-Result<void> PosixJobs::stop(std::int64_t id) {
+Result<void> PosixJobs::stop(JobId id) {
     const std::lock_guard lock(mutex_);
     auto found = jobs_.find(id);
     if (found == jobs_.end()) return failure("invalid", "unknown job");
@@ -434,18 +460,18 @@ Result<void> PosixJobs::stop(std::int64_t id) {
     return reaped;
 }
 
-Result<std::vector<JobOutput>> PosixJobs::list() {
+Result<std::vector<JobStatus>> PosixJobs::list() {
     const std::lock_guard lock(mutex_);
     for (auto& [id, job] : jobs_) {
         (void)id;
         if (auto refreshed = refresh(job); !refreshed) return std::unexpected(refreshed.error());
     }
     prune_exited();
-    std::vector<JobOutput> result;
+    std::vector<JobStatus> result;
     for (const auto& [id, job] : jobs_) {
-        auto size = log_size(job);
-        if (!size) return std::unexpected(size.error());
-        result.push_back({id, job.arguments, {}, 0, *size, job.path, job.exit_code, job.log_limit});
+        auto entry = status(id, job);
+        if (!entry) return std::unexpected(entry.error());
+        result.push_back(std::move(*entry));
     }
     return result;
 }
@@ -456,14 +482,14 @@ Result<std::unique_ptr<Jobs>> Jobs::open(const std::filesystem::path& directory,
     return PosixJobs::create(directory, options);
 }
 
-} // namespace liteapp::workspace
+} // namespace liteapp::process
 
 #else
 
-namespace liteapp::workspace {
+namespace liteapp::process {
 
 Result<std::unique_ptr<Jobs>> Jobs::open(const std::filesystem::path&, JobOptions) { return std::make_unique<Jobs>(); }
 
-} // namespace liteapp::workspace
+} // namespace liteapp::process
 
 #endif

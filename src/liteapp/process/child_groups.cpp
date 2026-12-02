@@ -1,4 +1,4 @@
-#include "liteapp/core/child_groups.h"
+#include "liteapp/process/child_groups.h"
 
 #include <array>
 #include <atomic>
@@ -15,7 +15,7 @@
 #endif
 #endif
 
-namespace liteapp {
+namespace liteapp::process {
 
 #if defined(__unix__) || defined(__APPLE__)
 namespace {
@@ -67,7 +67,7 @@ void kill_child_groups_on_fatal_signals() noexcept {
     }
 }
 
-std::optional<std::uint64_t> process_start_time(int pid) noexcept {
+std::optional<std::uint64_t> start_time(int pid) noexcept {
     if (pid <= 1) return std::nullopt;
 #if defined(__APPLE__)
     proc_bsdinfo info{};
@@ -98,8 +98,8 @@ void register_child_group(int) noexcept {}
 void unregister_child_group(int) noexcept {}
 void kill_child_groups() noexcept {}
 void kill_child_groups_on_fatal_signals() noexcept {}
-std::optional<std::uint64_t> process_start_time(int) noexcept { return std::nullopt; }
+std::optional<std::uint64_t> start_time(int) noexcept { return std::nullopt; }
 
 #endif
 
-} // namespace liteapp
+} // namespace liteapp::process

@@ -47,7 +47,7 @@ liteapp/
   web/            dependency-free browser channel and host transports; ide/, markdown/ and media/ components
 ```
 
-Applications include headers such as `liteapp/http/server.h` and link `liteapp::core`, `liteapp::db`, `liteapp::fs`, `liteapp::http`, `liteapp::platform`, `liteapp::vfs`, or `liteapp::workspace`.
+Applications include headers such as `liteapp/http/server.h` and link `liteapp::core`, `liteapp::db`, `liteapp::fs`, `liteapp::http`, `liteapp::platform`, `liteapp::process`, `liteapp::vfs`, or `liteapp::workspace`.
 
 Native desktop applications can link `liteapp::app` and call
 `run_desktop_application()` after registering their routes. LiteApp owns
@@ -258,6 +258,30 @@ server.serve_static(*assets);
 
 The VFS rejects absolute, parent-relative, duplicate, encrypted, unsupported, oversized, and malformed entries before exposing content. Apps can lower the default archive, file-count, file-size, expanded-size, and path-length limits.
 
+## Background jobs
+
+`liteapp::process` runs long commands (dev servers, renders, transcodes, exports) without blocking the app, and makes
+sure they never outlive it. POSIX; other platforms build stubs that report `unsupported`.
+
+```cpp
+auto jobs = liteapp::process::Jobs::open(project_dir);  // Result<std::unique_ptr<Jobs>>
+auto id = (*jobs)->start({.arguments = {"ffmpeg", "-i", "in.mov", "out.mp4"},
+                          .environment = {{"AV_LOG_FORCE_NOCOLOR", "1"}}});
+auto page = (*jobs)->read_output(*id, {.offset = 0, .wait = std::chrono::seconds(1)});
+// page->text, page->next_offset, page->job.running(), page->job.exit_code
+(*jobs)->stop(*id);  // SIGTERM, grace period, then SIGKILL of the whole process group
+```
+
+- Each job runs in its own process group with stdout and stderr combined in a private, size-capped log that
+  `read_output` pages by byte offset. `list()` reports every job; `write_input` feeds jobs started `interactive`.
+- `Jobs::ForegroundWait` and `yield_foreground()` let a caller block on a job and later release it to keep running in
+  the background (a "Ctrl-B" key).
+- Destroying `Jobs` stops every job and removes its logs. `liteapp/process/child_groups.h` covers exits that skip
+  destructors: `kill_child_groups()` is async-signal-safe, and `kill_child_groups_on_fatal_signals()` installs it for
+  signals the app leaves at their default. `liteapp::app` calls it on a second Ctrl-C. After a crash or `SIGKILL`, the
+  next `Jobs::open` stops the jobs the dead process left behind. Other code that starts process groups can
+  `register_child_group` them too.
+
 ## Workspaces and IDE components
 
 LiteApp includes the pieces of a light local IDE so applications (coding agents, notebooks, document tools) can
@@ -273,9 +297,6 @@ Native (`liteapp::workspace`, POSIX; other platforms build stubs that report `un
   programs run with the user's privileges.
 - `Git` reports `git status` relative to the workspace and reads committed text at `HEAD`.
 - `Terminals` runs interactive shells on pseudo-terminals, one reader thread each.
-- `Jobs::open(directory)` selects a native job manager: POSIX on Unix/macOS, otherwise a default implementation
-  whose operations report `unsupported`. Jobs support output paging, stdin, stopping and private logs;
-  destruction stops running process groups and removes their logs. Applications own tool policies and permissions.
 - `WorkspaceServices` exposes file, Git and terminal operations as `fs.*`, `git.*` and `terminal.*` service methods
   (documented in `workspace/services.h`); `liteapp::EventHub` (`liteapp::service`) broadcasts application events to every open
   page and can replay a running operation to a page that connects late.
