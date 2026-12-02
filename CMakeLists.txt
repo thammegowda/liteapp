@@ -198,6 +198,7 @@ liteapp_harden(liteapp_service)
 # platforms build stubs that report "unsupported").
 if(NOT ANDROID)
     add_library(liteapp_workspace
+        src/liteapp/workspace/jobs.cpp
         src/liteapp/workspace/git.cpp
         src/liteapp/workspace/services.cpp
         src/liteapp/workspace/terminal.cpp

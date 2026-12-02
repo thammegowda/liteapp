@@ -273,8 +273,11 @@ Native (`liteapp::workspace`, POSIX; other platforms build stubs that report `un
   programs run with the user's privileges.
 - `Git` reports `git status` relative to the workspace and reads committed text at `HEAD`.
 - `Terminals` runs interactive shells on pseudo-terminals, one reader thread each.
-- `WorkspaceServices` exposes all of the above as `fs.*`, `git.*` and `terminal.*` service methods (documented in
-  `workspace/services.h`); `liteapp::EventHub` (`liteapp::service`) broadcasts application events to every open
+- `Jobs::open(directory)` selects a native job manager: POSIX on Unix/macOS, otherwise a default implementation
+  whose operations report `unsupported`. Jobs support output paging, stdin, stopping and private logs;
+  destruction stops running process groups and removes their logs. Applications own tool policies and permissions.
+- `WorkspaceServices` exposes file, Git and terminal operations as `fs.*`, `git.*` and `terminal.*` service methods
+  (documented in `workspace/services.h`); `liteapp::EventHub` (`liteapp::service`) broadcasts application events to every open
   page and can replay a running operation to a page that connects late.
 
 Browser (`web/ide/`, plain ES modules; DOM elements and the call function are passed in). They pair with
