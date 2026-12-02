@@ -1,3 +1,4 @@
+#include <chrono>
 #include <optional>
 #include <span>
 #include <string>
@@ -92,4 +93,16 @@ TEST_F(FrameworkWebSocket, ClosesOnOversizedMessages) {
     ASSERT_TRUE(oversized.send(std::string(65, 'x')));
     std::string response;
     EXPECT_EQ(oversized.read(response), httplib::ws::ReadResult::Fail);
+}
+
+TEST_F(FrameworkWebSocket, StopsPromptlyWithOpenWebSocket) {
+    httplib::ws::WebSocketClient idle{url(), headers};
+    idle.set_read_timeout(5);
+    ASSERT_TRUE(idle.connect());
+    const auto started = std::chrono::steady_clock::now();
+    server->stop();
+    const auto waited = running->wait();
+    EXPECT_TRUE(waited) << waited.error().message;
+    const auto elapsed = std::chrono::steady_clock::now() - started;
+    EXPECT_LT(elapsed, std::chrono::seconds(2)) << "stop() must wake idle WebSocket reads immediately";
 }

@@ -83,6 +83,7 @@ target_link_libraries(liteapp_sqlite PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
 
 add_library(liteapp_core
     src/liteapp/core/base64.cpp
+    src/liteapp/core/child_groups.cpp
     src/liteapp/core/random.cpp
     src/liteapp/core/sha256.cpp
 )

@@ -1,4 +1,5 @@
 #include "liteapp/app/desktop.h"
+#include "liteapp/core/child_groups.h"
 
 #include <atomic>
 #include <optional>
@@ -10,6 +11,7 @@
 #else
 #include <pthread.h>
 #include <signal.h>
+#include <unistd.h>
 #endif
 
 #include "liteapp/platform/openers.h"
@@ -80,13 +82,24 @@ private:
             ::pthread_kill(watcher_.native_handle(), SIGTERM);
             watcher_.join();
         }
+        if (stopper_.joinable()) stopper_.join();
         ::pthread_sigmask(SIG_SETMASK, &previous_, nullptr);
     }
     void watch(std::function<void()> on_signal) {
         watcher_ = std::thread([this, on_signal = std::move(on_signal)] {
-            int received = 0;
-            ::sigwait(&signals_, &received);
-            if (!cancelled_) on_signal();
+            bool stopping = false;
+            for (;;) {
+                int received = 0;
+                if (::sigwait(&signals_, &received) != 0) break;
+                if (cancelled_) break;
+                // A second signal exits at once; still stop child process groups, which destructors would have.
+                if (stopping) {
+                    liteapp::kill_child_groups();
+                    ::_exit(128 + received);
+                }
+                stopping = true;
+                stopper_ = std::thread(on_signal);
+            }
         });
     }
 
@@ -94,6 +107,7 @@ private:
     sigset_t signals_{};
     sigset_t previous_{};
     std::atomic<bool> cancelled_{false};
+    std::thread stopper_;
 #endif
     std::thread watcher_;
 };

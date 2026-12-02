@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -10,8 +11,10 @@
 #include <utility>
 
 #if defined(__unix__) || defined(__APPLE__)
+#include "liteapp/core/child_groups.h"
 #include "liteapp/core/posix.h"
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/socket.h>
@@ -66,6 +69,66 @@ std::unexpected<Error> io_error(std::string operation) {
     return failure("io", std::move(operation) + ": " + std::strerror(errno));
 }
 
+constexpr std::string_view LOG_DIRECTORY_PREFIX = "liteapp-jobs-";
+
+// "<pid> <start time>": identifies a live process even after its PID could have been reused.
+std::string process_record(pid_t pid) {
+    const auto started = process_start_time(pid);
+    return std::to_string(pid) + ' ' + (started ? std::to_string(*started) : std::string("0")) + '\n';
+}
+
+bool write_record(const std::filesystem::path& path, const std::string& text) {
+    posix::FileDescriptor file(::open(path.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600));
+    return file && ::write(file.get(), text.data(), text.size()) == static_cast<ssize_t>(text.size());
+}
+
+// The process a record names, if that exact process (same PID and start time) is still running.
+std::optional<pid_t> live_process(int directory, const char* name) {
+    posix::FileDescriptor file(::openat(directory, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+    if (!file) return std::nullopt;
+    char text[64]{};
+    if (::read(file.get(), text, sizeof(text) - 1) <= 0) return std::nullopt;
+    long long pid = 0;
+    unsigned long long started = 0;
+    if (std::sscanf(text, "%lld %llu", &pid, &started) != 2 || pid <= 1 || !started) return std::nullopt;
+    const auto now = process_start_time(static_cast<int>(pid));
+    if (!now || *now != started) return std::nullopt;
+    return static_cast<pid_t>(pid);
+}
+
+// Log directories of processes that died without cleaning up (SIGKILL, a crash): kills their recorded job groups and
+// removes the directory. Only this user's directories with an owner record are touched; a directory whose owner is
+// still running, or whose record is missing (being created, or from an older version), is left alone.
+void sweep_abandoned(const std::filesystem::path& temp) {
+    std::error_code error;
+    for (const auto& entry : std::filesystem::directory_iterator(temp, error)) {
+        const auto name = entry.path().filename().string();
+        if (!name.starts_with(LOG_DIRECTORY_PREFIX)) continue;
+        struct stat info{};
+        if (::lstat(entry.path().c_str(), &info) < 0 || !S_ISDIR(info.st_mode) || info.st_uid != ::getuid()) continue;
+        posix::FileDescriptor directory(::open(entry.path().c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+        if (!directory || ::faccessat(directory.get(), "owner", F_OK, AT_SYMLINK_NOFOLLOW) < 0) continue;
+        if (live_process(directory.get(), "owner")) continue;
+        const auto duplicate = ::fcntl(directory.get(), F_DUPFD_CLOEXEC, 0);
+        auto* raw = duplicate < 0 ? nullptr : ::fdopendir(duplicate);
+        if (!raw) {
+            if (duplicate >= 0) ::close(duplicate);
+            continue;
+        }
+        std::vector<std::string> files;
+        while (const auto* item = ::readdir(raw)) {
+            const std::string file = item->d_name;
+            if (file == "." || file == "..") continue;
+            if (file.ends_with(".job"))
+                if (const auto leader = live_process(directory.get(), file.c_str())) ::kill(-*leader, SIGKILL);
+            files.push_back(file);
+        }
+        ::closedir(raw);
+        for (const auto& file : files) ::unlinkat(directory.get(), file.c_str(), 0);
+        ::rmdir(entry.path().c_str());
+    }
+}
+
 class PosixJobs final : public Jobs {
 public:
     static Result<std::unique_ptr<Jobs>> create(const std::filesystem::path& directory, JobOptions options);
@@ -92,7 +155,9 @@ private:
     };
 
     Result<std::uint64_t> log_size(const Job& job) const;
-    Result<void> kill_group(Job& job);
+    static bool leader_exited(const Job& job);
+    Result<void> reap(Job& job);
+    std::filesystem::path record_path(const Job& job) const;
     Result<void> refresh(Job& job);
     void prune_exited(std::int64_t keep_id = 0);
 
@@ -111,13 +176,26 @@ Result<std::uint64_t> PosixJobs::log_size(const Job& job) const {
     return static_cast<std::uint64_t>(std::max<off_t>(info.st_size, 0));
 }
 
-Result<void> PosixJobs::kill_group(Job& job) {
-    if (::kill(-job.pid, SIGKILL) < 0 && errno != ESRCH) return io_error("stop job");
-    if (::kill(job.pid, SIGKILL) < 0 && errno != ESRCH) return io_error("stop job leader");
+bool PosixJobs::leader_exited(const Job& job) {
+    siginfo_t info{};
+    return ::waitid(P_PID, static_cast<id_t>(job.pid), &info, WEXITED | WNOHANG | WNOWAIT) == 0 && info.si_pid != 0;
+}
+
+std::filesystem::path PosixJobs::record_path(const Job& job) const {
+    return logs_ / (job.path.stem().string() + ".job");
+}
+
+// Kills whatever remains of the job's group, then reaps the leader. The unreaped leader reserves the group ID, so the
+// kill cannot reach an unrelated group; the group is unregistered before the reap for the same reason.
+Result<void> PosixJobs::reap(Job& job) {
+    // macOS may report EPERM when the only remaining group member is the exited leader.
+    if (::kill(-job.pid, SIGKILL) < 0 && errno != ESRCH && errno != EPERM) return io_error("stop job");
+    unregister_child_group(job.pid);
     int status = 0;
     while (::waitpid(job.pid, &status, 0) < 0) {
         if (errno != EINTR) return io_error("reap job");
     }
+    ::unlink(record_path(job).c_str());
     job.exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
     job.exit_order = ++next_exit_order_;
     job.input.reset();
@@ -126,28 +204,12 @@ Result<void> PosixJobs::kill_group(Job& job) {
 
 Result<void> PosixJobs::refresh(Job& job) {
     if (job.exit_code) return {};
-    siginfo_t info{};
-    if (::waitid(P_PID, static_cast<id_t>(job.pid), &info, WEXITED | WNOHANG | WNOWAIT) < 0)
-        return io_error("inspect command");
-    if (info.si_pid) {
-        // The unreaped leader reserves the process-group ID until descendants have been stopped.
-        // macOS may report EPERM when the only remaining group member is the exited leader.
-        if (::kill(-job.pid, SIGKILL) < 0 && errno != ESRCH && errno != EPERM)
-            return io_error("stop command descendants");
-        int status = 0;
-        while (::waitpid(job.pid, &status, 0) < 0) {
-            if (errno != EINTR) return io_error("reap command");
-        }
-        job.exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
-        job.exit_order = ++next_exit_order_;
-        job.input.reset();
-        return {};
-    }
+    if (leader_exited(job)) return reap(job);
     auto size = log_size(job);
     if (!size) return std::unexpected(size.error());
     if (*size > options_.max_log_bytes) {
         job.log_limit = true;
-        return kill_group(job);
+        return reap(job);
     }
     return {};
 }
@@ -184,46 +246,45 @@ Result<std::unique_ptr<Jobs>> PosixJobs::create(const std::filesystem::path& dir
     std::error_code error;
     const auto temp = std::filesystem::temp_directory_path(error);
     if (error) return failure("io", "find temporary directory: " + error.message());
-    auto pattern = (temp / "liteapp-jobs-XXXXXX").string();
+    sweep_abandoned(temp);
+    auto pattern = (temp / (std::string(LOG_DIRECTORY_PREFIX) + "XXXXXX")).string();
     if (!::mkdtemp(pattern.data())) return io_error("create job log directory");
     jobs->logs_ = pattern;
+    if (!write_record(jobs->logs_ / "owner", process_record(::getpid()))) {
+        ::rmdir(jobs->logs_.c_str());
+        return io_error("record job log directory owner");
+    }
     return std::unique_ptr<Jobs>(std::move(jobs));
 }
 
 PosixJobs::~PosixJobs() {
     close_all();
-    if (!logs_.empty()) ::rmdir(logs_.c_str());
+    if (!logs_.empty()) {
+        ::unlink((logs_ / "owner").c_str());
+        ::rmdir(logs_.c_str());
+    }
 }
 
 void PosixJobs::close_all() {
     const std::lock_guard lock(mutex_);
-    std::vector<pid_t> active;
+    bool running = false;
     for (auto& [id, job] : jobs_) {
         (void)id;
-        if (!job.exit_code) {
-            ::kill(-job.pid, SIGTERM);
-            active.push_back(job.pid);
-        }
+        if (job.exit_code) continue;
+        ::kill(-job.pid, SIGTERM);
+        running = true;
     }
-    if (!active.empty() && options_.stop_grace.count() > 0) {
-        const auto grace = std::min(options_.stop_grace, std::chrono::milliseconds(500));
-        const auto deadline = std::chrono::steady_clock::now() + grace;
-        while (!active.empty() && std::chrono::steady_clock::now() < deadline) {
-            std::erase_if(active, [](pid_t pid) {
-                int status = 0;
-                return ::waitpid(pid, &status, WNOHANG) != 0;
-            });
-            if (!active.empty()) std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        }
+    if (running && options_.stop_grace.count() > 0) {
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::min(options_.stop_grace, std::chrono::milliseconds(500));
+        while (std::chrono::steady_clock::now() < deadline && std::ranges::any_of(jobs_, [](const auto& entry) {
+                   return !entry.second.exit_code && !leader_exited(entry.second);
+               }))
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
     for (auto& [id, job] : jobs_) {
         (void)id;
-        if (!job.exit_code) {
-            ::kill(-job.pid, SIGKILL);
-            ::kill(job.pid, SIGKILL);
-            while (::waitpid(job.pid, nullptr, 0) < 0 && errno == EINTR) {
-            }
-        }
+        if (!job.exit_code) (void)reap(job);
         ::unlink(job.path.c_str());
     }
     jobs_.clear();
@@ -293,7 +354,9 @@ Result<std::int64_t> PosixJobs::start(const std::vector<std::string>& arguments,
         ::_exit(127);
     }
     ::setpgid(pid, pid);
+    register_child_group(pid);
     jobs_.emplace(id, Job{pid, arguments, std::move(log), std::move(input), path, std::nullopt});
+    (void)write_record(record_path(jobs_.at(id)), process_record(pid));
     return id;
 }
 
@@ -363,30 +426,12 @@ Result<void> PosixJobs::stop(std::int64_t id) {
     if (options_.stop_grace.count() > 0) {
         if (::kill(-job.pid, SIGTERM) < 0 && errno != ESRCH && errno != EPERM) return io_error("stop job");
         const auto deadline = std::chrono::steady_clock::now() + options_.stop_grace;
-        for (;;) {
-            siginfo_t info{};
-            if (::waitid(P_PID, static_cast<id_t>(job.pid), &info, WEXITED | WNOHANG | WNOWAIT) < 0)
-                return io_error("inspect job");
-            if (info.si_pid) {
-                if (::kill(-job.pid, SIGKILL) < 0 && errno != ESRCH && errno != EPERM)
-                    return io_error("stop job descendants");
-                int status = 0;
-                while (::waitpid(job.pid, &status, 0) < 0) {
-                    if (errno != EINTR) return io_error("reap job");
-                }
-                job.exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
-                job.exit_order = ++next_exit_order_;
-                job.input.reset();
-                prune_exited(id);
-                return {};
-            }
-            if (std::chrono::steady_clock::now() >= deadline) break;
+        while (!leader_exited(job) && std::chrono::steady_clock::now() < deadline)
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        }
     }
-    auto killed = kill_group(job);
-    if (killed) prune_exited(id);
-    return killed;
+    auto reaped = reap(job);
+    if (reaped) prune_exited(id);
+    return reaped;
 }
 
 Result<std::vector<JobOutput>> PosixJobs::list() {

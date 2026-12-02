@@ -13,13 +13,21 @@
 #include <nlohmann/json.hpp>
 
 #include "liteapp/core/base64.h"
+#include "liteapp/core/child_groups.h"
 #include "liteapp/service/event_hub.h"
 #include "liteapp/workspace/git.h"
+#include "liteapp/workspace/jobs.h"
 #include "liteapp/workspace/services.h"
 #include "liteapp/workspace/workspace.h"
 #include "support.h"
 
 #if defined(__unix__) || defined(__APPLE__)
+
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <cerrno>
 
 namespace {
 using Json = nlohmann::json;
@@ -196,6 +204,67 @@ TEST(FrameworkWorkspace, BoundsCommands) {
     auto stopped = workspace->execute({"/bin/sh", "-c", "sleep 5"}, stop.get_token());
     ASSERT_FALSE(stopped);
     EXPECT_EQ(stopped.error().code, "cancelled");
+}
+
+TEST(FrameworkJobs, KillChildGroupsStopsRunningJobs) {
+    TemporaryDirectory directory;
+    auto jobs = liteapp::workspace::Jobs::open(directory.path);
+    ASSERT_TRUE(jobs);
+    auto id = (*jobs)->start({"/bin/sh", "-c", "sleep 300"});
+    ASSERT_TRUE(id);
+    liteapp::kill_child_groups();
+    std::optional<int> exit_code;
+    for (int attempt = 0; attempt < 100 && !exit_code; ++attempt) {
+        auto listed = (*jobs)->list();
+        ASSERT_TRUE(listed);
+        exit_code = listed->front().exit_code;
+        if (!exit_code) std::this_thread::sleep_for(std::chrono::milliseconds{20});
+    }
+    EXPECT_EQ(exit_code, 128 + SIGKILL);
+}
+
+// A process killed without running destructors leaves its jobs running; the next Jobs::open stops them.
+TEST(FrameworkJobs, OpenStopsJobsOfAnAbandonedOwner) {
+    TemporaryDirectory directory;
+    const auto pid_file = directory.path / "job.pid";
+    const auto logs_file = directory.path / "logs";
+    const auto owner = ::fork();
+    ASSERT_GE(owner, 0);
+    if (owner == 0) {
+        auto jobs = liteapp::workspace::Jobs::open(directory.path);
+        if (!jobs) ::_exit(1);
+        auto id = (*jobs)->start({"/bin/sh", "-c", "echo $$ > \"$0\"; exec sleep 300", pid_file.string()});
+        auto listed = (*jobs)->list();
+        if (!id || !listed) ::_exit(1);
+        std::ofstream(logs_file) << listed->front().log_path.parent_path().string();
+        std::error_code error;
+        for (int attempt = 0; attempt < 200; ++attempt) {
+            const auto size = std::filesystem::file_size(pid_file, error);
+            if (!error && size > 0) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds{10});
+        }
+        ::_exit(0);
+    }
+    int status = 0;
+    ASSERT_EQ(::waitpid(owner, &status, 0), owner);
+    ASSERT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    pid_t job = 0;
+    std::ifstream(pid_file) >> job;
+    std::string logs;
+    std::getline(std::ifstream(logs_file), logs);
+    ASSERT_GT(job, 1);
+    ASSERT_EQ(::kill(job, 0), 0) << "the orphaned job must still be running before the sweep";
+
+    auto jobs = liteapp::workspace::Jobs::open(directory.path);
+    ASSERT_TRUE(jobs);
+    bool gone = false;
+    for (int attempt = 0; attempt < 200 && !gone; ++attempt) {
+        gone = ::kill(job, 0) < 0 && errno == ESRCH;
+        if (!gone) std::this_thread::sleep_for(std::chrono::milliseconds{10});
+    }
+    if (!gone) ::kill(job, SIGKILL);
+    EXPECT_TRUE(gone);
+    EXPECT_FALSE(std::filesystem::exists(logs));
 }
 
 TEST(FrameworkWorkspace, ReportsGitChanges) {
