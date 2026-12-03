@@ -29,11 +29,11 @@ struct JobOptions {
 };
 
 struct JobSpec {
-    std::vector<std::string> arguments;
+    std::vector<std::string> arguments{};
     // Relative to the Jobs directory, or absolute; empty runs in the Jobs directory.
-    std::filesystem::path directory;
+    std::filesystem::path directory{};
     // Added to, or replacing, the inherited environment.
-    std::vector<std::pair<std::string, std::string>> environment;
+    std::vector<std::pair<std::string, std::string>> environment{};
     // Connects stdin for write_input(); otherwise stdin is /dev/null.
     bool interactive{false};
 };
