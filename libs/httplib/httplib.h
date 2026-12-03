@@ -11,6 +11,11 @@
 #define CPPHTTPLIB_VERSION "0.49.0"
 #define CPPHTTPLIB_VERSION_NUM "0x003100"
 
+// LiteApp patch: Server::stop() also shuts down every active connection, so long-lived reads (WebSocket handlers,
+// keep-alive waits) return immediately instead of holding shutdown for up to the read timeout. Search for
+// "LiteApp patch" when upgrading. On Windows, where WSAPoll ignores a local shutdown, socket waits poll in short
+// slices and check the sockets stop() shut down.
+
 #ifdef _WIN32
 #if defined(_WIN32_WINNT) && _WIN32_WINNT < 0x0A00
 #error                                                                         \
@@ -1865,6 +1870,10 @@ protected:
                        const std::function<void(Request &)> &setup_request,
                        bool *websocket_upgraded = nullptr);
 
+  // LiteApp patch: untracks, shuts down and closes an accepted connection. Untracking first keeps stop() from
+  // touching a descriptor number the kernel may already have reused.
+  void close_connection(socket_t sock);
+
   std::atomic<socket_t> svr_sock_{INVALID_SOCKET};
 
   std::vector<std::string> trusted_proxies_;
@@ -1946,6 +1955,11 @@ private:
                          ContentReceiver multipart_receiver) const;
 
   virtual bool process_and_close_socket(socket_t sock);
+
+  // LiteApp patch: false once stop() has run, so the caller closes the connection instead of serving it.
+  bool track_connection(socket_t sock);
+  std::mutex connections_mutex_;
+  std::set<socket_t> connections_;
 
   void output_log(const Request &req, const Response &res) const;
   void output_pre_compression_log(const Request &req,
@@ -5641,6 +5655,32 @@ inline int poll_wrapper(struct pollfd *fds, nfds_t nfds, int timeout) {
 #endif
 }
 
+// LiteApp patch: WSAPoll does not wake on a local shutdown(), so Server::stop() records the connections it shut
+// down and, on Windows, select_impl() waits in short slices that notice them.
+inline std::mutex &stopped_sockets_mutex() {
+  static std::mutex mutex;
+  return mutex;
+}
+
+inline std::set<socket_t> &stopped_sockets() {
+  static std::set<socket_t> sockets;
+  return sockets;
+}
+
+inline void set_socket_stopped(socket_t sock, bool stopped) {
+  std::lock_guard<std::mutex> guard(stopped_sockets_mutex());
+  if (stopped) {
+    stopped_sockets().insert(sock);
+  } else {
+    stopped_sockets().erase(sock);
+  }
+}
+
+inline bool is_socket_stopped(socket_t sock) {
+  std::lock_guard<std::mutex> guard(stopped_sockets_mutex());
+  return stopped_sockets().count(sock) > 0;
+}
+
 inline ssize_t select_impl(socket_t sock, short events, time_t sec,
                            time_t usec) {
   struct pollfd pfd;
@@ -5650,7 +5690,21 @@ inline ssize_t select_impl(socket_t sock, short events, time_t sec,
 
   auto timeout = static_cast<int>(sec * 1000 + usec / 1000);
 
+#ifdef _WIN32
+  constexpr int slice_ms = 50;
+  for (;;) {
+    auto wait = (timeout < 0 || timeout > slice_ms) ? slice_ms : timeout;
+    auto res = handle_EINTR([&]() { return poll_wrapper(&pfd, 1, wait); });
+    if (res != 0) { return res; }
+    if (is_socket_stopped(sock)) {
+      pfd.revents = POLLHUP;
+      return 1;
+    }
+    if (timeout >= 0 && (timeout -= wait) <= 0) { return 0; }
+  }
+#else
   return handle_EINTR([&]() { return poll_wrapper(&pfd, 1, timeout); });
+#endif
 }
 
 inline ssize_t select_read(socket_t sock, time_t sec, time_t usec) {
@@ -11466,7 +11520,32 @@ inline void Server::stop() noexcept {
     detail::shutdown_socket(sock);
     detail::close_socket(sock);
   }
+  // LiteApp patch: wake workers blocked on active connections; each worker still closes its own descriptor.
+  {
+    std::lock_guard<std::mutex> guard(connections_mutex_);
+    for (auto sock : connections_) {
+      detail::set_socket_stopped(sock, true);
+      detail::shutdown_socket(sock);
+    }
+  }
   is_decommissioned = false;
+}
+
+inline bool Server::track_connection(socket_t sock) {
+  std::lock_guard<std::mutex> guard(connections_mutex_);
+  if (svr_sock_ == INVALID_SOCKET) { return false; }
+  connections_.insert(sock);
+  return true;
+}
+
+inline void Server::close_connection(socket_t sock) {
+  {
+    std::lock_guard<std::mutex> guard(connections_mutex_);
+    connections_.erase(sock);
+  }
+  detail::set_socket_stopped(sock, false);
+  detail::shutdown_socket(sock);
+  detail::close_socket(sock);
 }
 
 inline void Server::decommission() { is_decommissioned = true; }
@@ -12084,8 +12163,15 @@ inline bool Server::listen_internal() {
 
       if (tcp_nodelay_) { set_socket_opt(sock, IPPROTO_TCP, TCP_NODELAY, 1); }
 
-      if (!task_queue->enqueue(
-              [this, sock]() { process_and_close_socket(sock); })) {
+      if (!task_queue->enqueue([this, sock]() {
+            // LiteApp patch: connections dequeued after stop() are refused.
+            if (track_connection(sock)) {
+              process_and_close_socket(sock);
+            } else {
+              detail::shutdown_socket(sock);
+              detail::close_socket(sock);
+            }
+          })) {
         output_error_log(Error::ResourceExhaustion, nullptr);
         detail::shutdown_socket(sock);
         detail::close_socket(sock);
@@ -12688,8 +12774,7 @@ inline bool Server::process_and_close_socket(socket_t sock) {
                                nullptr, &websocket_upgraded);
       });
 
-  detail::shutdown_socket(sock);
-  detail::close_socket(sock);
+  this->close_connection(sock); // LiteApp patch
   return ret;
 }
 
@@ -16025,8 +16110,7 @@ inline bool SSLServer::process_and_close_socket(socket_t sock) {
 
   if (!session) {
     last_ssl_error_ = static_cast<int>(get_error());
-    detail::shutdown_socket(sock);
-    detail::close_socket(sock);
+    close_connection(sock); // LiteApp patch
     return false;
   }
 
@@ -16037,8 +16121,7 @@ inline bool SSLServer::process_and_close_socket(socket_t sock) {
   auto cleanup = detail::scope_exit([&] {
     if (handshake_done) { shutdown(session, !websocket_upgraded && ret); }
     free_session(session);
-    detail::shutdown_socket(sock);
-    detail::close_socket(sock);
+    close_connection(sock); // LiteApp patch
   });
 
   // Perform TLS accept handshake with timeout

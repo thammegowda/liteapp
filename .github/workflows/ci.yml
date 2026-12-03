@@ -1,7 +1,9 @@
 name: LiteApp CI
 
 on:
+  # PR branches are covered by pull_request; also running on their pushes would duplicate every job.
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -99,6 +101,13 @@ jobs:
       - name: Build dual-host skeleton with MSVC
         if: runner.os == 'Windows'
         run: cmake --build build-dual-host --config Release --parallel
+
+      # Workspaces and terminals are POSIX; on Windows the library's stubs are covered by the native test build.
+      - name: Build IDE example
+        if: runner.os != 'Windows'
+        run: |
+          cmake -S examples/ide -B build-example-ide -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-example-ide --parallel
 
       - name: Upload dual-host skeleton
         uses: actions/upload-artifact@v6
