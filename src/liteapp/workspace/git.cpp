@@ -90,7 +90,15 @@ Result<std::optional<std::string>> Git::head_text_checked(std::string_view path)
     auto normalized = workspace_.normalize(path, false);
     if (!normalized) return std::unexpected(normalized.error());
     auto old = workspace_.execute({"git", "show", "HEAD:./" + *normalized});
-    if (!old || old->exit_code != 0 || old->truncated) return std::nullopt;
+    if (!old) return std::unexpected(old.error());
+    if (old->timed_out) return std::unexpected(Error{"timeout", "reading the committed file timed out"});
+    if (old->truncated) return std::unexpected(Error{"too_large", "committed file exceeds the command output limit"});
+    if (old->exit_code != 0) {
+        if (old->output.find("does not exist in 'HEAD'") != std::string::npos ||
+            old->output.find("exists on disk, but not in 'HEAD'") != std::string::npos)
+            return std::nullopt;
+        return std::unexpected(Error{"git", "cannot read committed file: " + old->output});
+    }
     if (!valid_utf8(old->output)) return std::unexpected(Error{"binary", "binary file"});
     return std::move(old->output);
 }

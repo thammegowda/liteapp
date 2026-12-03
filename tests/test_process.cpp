@@ -170,4 +170,31 @@ TEST(FrameworkProcess, OpenStopsJobsOfAnAbandonedOwner) {
     EXPECT_FALSE(std::filesystem::exists(logs));
 }
 
+TEST(FrameworkProcess, EnforcesLogLimitWithoutPollingOutput) {
+    TemporaryDirectory directory;
+    liteapp::process::JobOptions options;
+    options.max_log_bytes = 1024;
+    options.stop_grace = std::chrono::milliseconds{0};
+    auto opened = Jobs::open(directory.path, options);
+    ASSERT_TRUE(opened) << opened.error().message;
+    auto& jobs = **opened;
+    auto started = jobs.start({.arguments = {"/bin/sh", "-c", "while :; do printf 1234567890; done"}});
+    ASSERT_TRUE(started) << started.error().message;
+
+    std::optional<liteapp::process::JobStatus> stopped;
+    for (int attempt = 0; attempt < 200; ++attempt) {
+        auto current = jobs.list();
+        ASSERT_TRUE(current) << current.error().message;
+        ASSERT_EQ(current->size(), 1U);
+        if (current->front().log_limit) {
+            stopped = current->front();
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{10});
+    }
+    ASSERT_TRUE(stopped) << "a job must be capped even if no caller reads its output";
+    EXPECT_FALSE(stopped->running());
+    EXPECT_LE(stopped->log_bytes, options.max_log_bytes);
+}
+
 #endif

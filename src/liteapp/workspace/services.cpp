@@ -120,7 +120,7 @@ void WorkspaceServices::register_methods(ServiceRouter& router) {
         auto old = git_->head_text_checked(*path);
         if (!old) return std::unexpected(old.error());
         auto current = workspace_.read(*path);
-        if (!current && current.error().code != "io") return std::unexpected(current.error());
+        if (!current && current.error().code != "not_found") return std::unexpected(current.error());
         return Json{{"path", *path},
                     {"old", old->value_or("")},
                     {"old_exists", old->has_value()},

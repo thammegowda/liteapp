@@ -1,3 +1,5 @@
+#include <atomic>
+#include <barrier>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
@@ -161,6 +163,28 @@ TEST(FrameworkWorkspace, WritesAtomicallyAndDetectsConflicts) {
     ASSERT_TRUE(workspace->write("docs/a.md", "# A"));
     for (const auto& entry : std::filesystem::directory_iterator(directory.path))
         EXPECT_FALSE(entry.path().filename().string().starts_with(".liteapp-")) << "temporary file left behind";
+
+    auto shared = workspace->write("concurrent.txt", "initial", 0);
+    ASSERT_TRUE(shared);
+    std::this_thread::sleep_for(std::chrono::milliseconds{5});
+    std::barrier start{3};
+    std::atomic_int writes{0};
+    std::atomic_int conflicts{0};
+    const auto write_same_version = [&] {
+        start.arrive_and_wait();
+        const auto result = workspace->write("concurrent.txt", "replacement", *shared);
+        if (result)
+            ++writes;
+        else if (result.error().code == "conflict")
+            ++conflicts;
+    };
+    std::thread first{write_same_version};
+    std::thread second{write_same_version};
+    start.arrive_and_wait();
+    first.join();
+    second.join();
+    EXPECT_EQ(writes.load(), 1);
+    EXPECT_EQ(conflicts.load(), 1);
 }
 
 TEST(FrameworkWorkspace, ReadsPagesOnCharacterBoundaries) {
@@ -196,6 +220,9 @@ TEST(FrameworkWorkspace, BoundsCommands) {
     auto slow = workspace->execute({"/bin/sh", "-c", "sleep 5"});
     ASSERT_TRUE(slow);
     EXPECT_TRUE(slow->timed_out);
+    auto silent_slow = workspace->execute({"/bin/sh", "-c", "exec >/dev/null 2>&1; sleep 5"});
+    ASSERT_TRUE(silent_slow);
+    EXPECT_TRUE(silent_slow->timed_out) << "the deadline also applies after command output reaches EOF";
     std::stop_source stop;
     std::jthread canceller([&] {
         std::this_thread::sleep_for(std::chrono::milliseconds{50});
@@ -204,6 +231,15 @@ TEST(FrameworkWorkspace, BoundsCommands) {
     auto stopped = workspace->execute({"/bin/sh", "-c", "sleep 5"}, stop.get_token());
     ASSERT_FALSE(stopped);
     EXPECT_EQ(stopped.error().code, "cancelled");
+    std::stop_source silent_stop;
+    std::jthread silent_canceller([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds{50});
+        silent_stop.request_stop();
+    });
+    auto silent_stopped =
+        workspace->execute({"/bin/sh", "-c", "exec >/dev/null 2>&1; sleep 5"}, silent_stop.get_token());
+    ASSERT_FALSE(silent_stopped);
+    EXPECT_EQ(silent_stopped.error().code, "cancelled");
 }
 
 TEST(FrameworkWorkspace, ReportsGitChanges) {
@@ -242,6 +278,30 @@ TEST(FrameworkWorkspace, ReportsGitChanges) {
     const auto binary_diff = client.wait("binary-diff");
     EXPECT_EQ(binary_diff["type"], "error");
     EXPECT_EQ(binary_diff["payload"]["code"], "binary");
+    std::filesystem::remove(root / "sub/kept.txt");
+    std::filesystem::create_symlink(root / "sub/fresh.txt", root / "sub/kept.txt");
+    client.send("unreadable-diff", "git.diff", {{"path", "kept.txt"}});
+    const auto unreadable_diff = client.wait("unreadable-diff");
+    EXPECT_EQ(unreadable_diff["type"], "error");
+    EXPECT_EQ(unreadable_diff["payload"]["code"], "io")
+        << "workspace I/O failures must not be reported as a deleted current file";
+}
+
+TEST(FrameworkWorkspace, ReportsOversizedCommittedFilesInsteadOfTreatingThemAsMissing) {
+    if (std::system("git --version > /dev/null 2>&1") != 0) GTEST_SKIP() << "git is not installed";
+    TemporaryDirectory directory;
+    write_file(directory.path / "large.txt", std::string(64, 'x'));
+    const auto git = "git -C '" + directory.path.string() + "' -c user.name=t -c user.email=t@example.com ";
+    ASSERT_EQ(std::system((git + "init -q && " + git + "add -A && " + git + "commit -qm init").c_str()), 0);
+    liteapp::workspace::Options options;
+    options.limits.max_command_output = 16;
+    auto workspace = Workspace::open(directory.path, options);
+    ASSERT_TRUE(workspace);
+    auto repository = liteapp::workspace::Git::find(*workspace);
+    ASSERT_TRUE(repository);
+    auto committed = repository->head_text_checked("large.txt");
+    ASSERT_FALSE(committed);
+    EXPECT_EQ(committed.error().code, "too_large");
 }
 
 TEST(FrameworkWorkspace, TerminalInputCanBeCancelledAndShutdownIsFinal) {
@@ -334,6 +394,34 @@ TEST(FrameworkEventHub, ReplaysTheOpenRecordingToLateSubscribers) {
         << "a closed recording replays nothing";
     EXPECT_TRUE(late.wait("events", "files_changed", std::chrono::seconds{0}).is_null())
         << "unrecorded events are not replayed";
+    hub.close();
+}
+
+TEST(FrameworkEventHub, ReleasesCancelledSubscribersDuringIdlePeriods) {
+    liteapp::EventHub hub;
+    liteapp::ServiceRouter router;
+    std::atomic_bool subscribed{false};
+    router.register_async_method("events.subscribe", [&](liteapp::ServiceContext&, liteapp::ServiceResponder responder) {
+        hub.subscribe(std::move(responder));
+        subscribed.store(true);
+    });
+    auto lifetime = std::make_shared<int>(0);
+    std::weak_ptr<int> weak_lifetime = lifetime;
+    auto session = router.open({.send_text = [lifetime](std::string_view) { return true; }});
+    ASSERT_TRUE(session->receive_text(Json{
+        {"version", 1}, {"kind", "request"}, {"id", "events"}, {"method", "events.subscribe"},
+        {"payload", Json::object()},
+    }.dump()));
+    for (int attempt = 0; attempt < 100 && !subscribed.load(); ++attempt)
+        std::this_thread::sleep_for(std::chrono::milliseconds{5});
+    ASSERT_TRUE(subscribed.load());
+    ASSERT_TRUE(session->receive_text(Json{{"version", 1}, {"kind", "cancel"}, {"id", "events"}}.dump()));
+    session.reset();
+    lifetime.reset();
+
+    for (int attempt = 0; attempt < 200 && !weak_lifetime.expired(); ++attempt)
+        std::this_thread::sleep_for(std::chrono::milliseconds{10});
+    EXPECT_TRUE(weak_lifetime.expired()) << "cancelled responders must not be retained until another event is published";
     hub.close();
 }
 

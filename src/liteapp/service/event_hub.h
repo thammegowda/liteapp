@@ -4,6 +4,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -17,6 +18,8 @@ namespace liteapp {
 // subscribe later, so a page that reloads mid-operation catches up on everything the operation has shown so far.
 class EventHub {
 public:
+    EventHub();
+
     // Keeps the responder open and emits each published event to it until the client cancels or the hub closes.
     void subscribe(ServiceResponder responder);
     // Emits an event to every subscriber; `record` keeps it for replay while a recording is open.
@@ -33,6 +36,7 @@ private:
     std::vector<std::shared_ptr<ServiceResponder>> subscribers_;
     std::vector<std::pair<std::string, nlohmann::json>> recording_;
     bool recording_open_{false};
+    std::jthread cleanup_thread_;
 };
 
 }  // namespace liteapp

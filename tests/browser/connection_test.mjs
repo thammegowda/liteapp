@@ -61,3 +61,46 @@ test('disposes pending requests when the transport closes', async () => {
     await assert.rejects(request, /Connection closed/);
     await assert.rejects(connection.call('after-close'), /not connected/);
 });
+
+test('retries when reconnection state restoration fails', async () => {
+    let opens = 0;
+    let attempts = 0;
+    let initial;
+    let resolveClosed;
+    let resolveRestored;
+    const closed = new Promise(resolve => { resolveClosed = resolve; });
+    const restored = new Promise(resolve => { resolveRestored = resolve; });
+    const connection = new Connection({
+        url: 'ws://example.test/ws',
+        open: async () => {
+            opens++;
+            const transport = new MockTransport({observeClose: opens < 3});
+            if (opens === 1) initial = transport;
+            return transport;
+        },
+        heartbeat: null,
+    });
+    const originalSetTimeout = globalThis.setTimeout;
+    globalThis.setTimeout = callback => {
+        queueMicrotask(callback);
+        return 0;
+    };
+    try {
+        await connection.connect({
+            onClosed: resolveClosed,
+            onReconnected: async () => {
+                if (++attempts === 1) throw new Error('resynchronization failed');
+                resolveRestored();
+            },
+            onError() {},
+        });
+        initial.disconnect();
+        await closed;
+        await restored;
+        assert.equal(opens, 3);
+        assert.equal(attempts, 2);
+        assert.deepEqual(await connection.call('ping'), {});
+    } finally {
+        globalThis.setTimeout = originalSetTimeout;
+    }
+});

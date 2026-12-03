@@ -8,6 +8,8 @@ function element(tag, className, text) {
     return node;
 }
 
+let nextTreeGroupId = 0;
+
 // A colored one-letter badge for a change status: modified, renamed, added, untracked or deleted.
 export function statusBadge(status) {
     return element('span', `tree-badge ${status}`, status[0].toUpperCase());
@@ -92,7 +94,9 @@ export class FileTree {
         }
         row.setAttribute('aria-expanded', `${this.#expanded.has(path)}`);
         const children = element('div', 'tree-children');
+        children.id = `liteapp-tree-group-${++nextTreeGroupId}`;
         children.setAttribute('role', 'group');
+        row.setAttribute('aria-owns', children.id);
         children.hidden = !this.#expanded.has(path);
         if (this.#expanded.has(path)) {
             const contents = await this.#directory(path, depth + 1, () => isCurrent() && this.#expanded.has(path));

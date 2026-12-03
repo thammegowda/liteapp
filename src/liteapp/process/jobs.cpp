@@ -1,12 +1,15 @@
 #include "liteapp/process/jobs.h"
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <poll.h>
+#include <system_error>
 #include <thread>
 #include <utility>
 
@@ -67,6 +70,63 @@ std::unexpected<Error> failure(std::string code, std::string message) {
 
 std::unexpected<Error> io_error(std::string operation) {
     return failure("io", std::move(operation) + ": " + std::strerror(errno));
+}
+
+struct OutputCaptureState {
+    std::atomic<bool> log_limit{false};
+    std::mutex mutex;
+    std::optional<Error> error;
+};
+
+void capture_output(std::stop_token stop, posix::FileDescriptor output, int log, pid_t pid, std::uint64_t max_bytes,
+                    const std::shared_ptr<OutputCaptureState>& state) {
+    const auto fail = [&](std::string operation) {
+        const auto error = io_error(std::move(operation)).error();
+        {
+            const std::lock_guard lock(state->mutex);
+            if (!state->error) state->error = error;
+        }
+        ::kill(-pid, SIGKILL);
+    };
+    std::uint64_t total = 0;
+    std::array<char, 16384> buffer{};
+    for (;;) {
+        pollfd ready{.fd = output.get(), .events = POLLIN, .revents = 0};
+        const auto polled = ::poll(&ready, 1, 100);
+        if (polled < 0) {
+            if (errno == EINTR) continue;
+            fail("poll job output");
+            return;
+        }
+        if (polled == 0) {
+            if (stop.stop_requested()) return;
+            continue;
+        }
+        const auto count = ::read(output.get(), buffer.data(), buffer.size());
+        if (count < 0) {
+            if (errno == EINTR) continue;
+            fail("read job output");
+            return;
+        }
+        if (count == 0) return;
+        const auto available = static_cast<std::uint64_t>(count);
+        const auto accepted = static_cast<std::size_t>(std::min(max_bytes - total, available));
+        for (std::size_t offset = 0; offset < accepted;) {
+            const auto written = ::write(log, buffer.data() + offset, accepted - offset);
+            if (written < 0 && errno == EINTR) continue;
+            if (written <= 0) {
+                fail("write job log");
+                return;
+            }
+            offset += static_cast<std::size_t>(written);
+        }
+        total += accepted;
+        if (accepted < static_cast<std::size_t>(count)) {
+            state->log_limit.store(true);
+            ::kill(-pid, SIGKILL);
+            return;
+        }
+    }
 }
 
 constexpr std::string_view LOG_DIRECTORY_PREFIX = "liteapp-jobs-";
@@ -143,7 +203,7 @@ public:
 
 private:
     struct Job {
-        pid_t pid;
+        pid_t pid{-1};
         std::vector<std::string> arguments;
         posix::FileDescriptor log;
         posix::FileDescriptor input;
@@ -151,6 +211,8 @@ private:
         std::optional<int> exit_code;
         bool log_limit{false};
         std::uint64_t exit_order{0};
+        std::shared_ptr<OutputCaptureState> capture;
+        std::jthread output;
     };
 
     Result<std::uint64_t> log_size(const Job& job) const;
@@ -201,6 +263,11 @@ Result<void> PosixJobs::reap(Job& job) {
     while (::waitpid(job.pid, &status, 0) < 0) {
         if (errno != EINTR) return io_error("reap job");
     }
+    if (job.output.joinable()) {
+        job.output.request_stop();
+        job.output.join();
+    }
+    if (job.capture) job.log_limit = job.capture->log_limit.load();
     ::unlink(record_path(job).c_str());
     job.exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
     job.exit_order = ++next_exit_order_;
@@ -209,14 +276,25 @@ Result<void> PosixJobs::reap(Job& job) {
 }
 
 Result<void> PosixJobs::refresh(Job& job) {
+    if (job.capture) {
+        std::optional<Error> capture_error;
+        {
+            const std::lock_guard lock(job.capture->mutex);
+            capture_error = job.capture->error;
+        }
+        if (capture_error) {
+            if (!job.exit_code) {
+                if (auto reaped = reap(job); !reaped) return std::unexpected(reaped.error());
+            }
+            return std::unexpected(*capture_error);
+        }
+        if (job.capture->log_limit.load()) {
+            job.log_limit = true;
+            return reap(job);
+        }
+    }
     if (job.exit_code) return {};
     if (leader_exited(job)) return reap(job);
-    auto size = log_size(job);
-    if (!size) return std::unexpected(size.error());
-    if (*size > options_.max_log_bytes) {
-        job.log_limit = true;
-        return reap(job);
-    }
     return {};
 }
 
@@ -331,6 +409,21 @@ Result<JobId> PosixJobs::start(const JobSpec& spec) {
     const auto path = logs_ / (std::to_string(id) + ".log");
     posix::FileDescriptor log(::open(path.c_str(), O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600));
     if (!log) return io_error("create job log");
+    int output_fds[2]{};
+    if (::pipe(output_fds) < 0) {
+        const auto saved = errno;
+        ::unlink(path.c_str());
+        errno = saved;
+        return io_error("create job output pipe");
+    }
+    posix::FileDescriptor output_read(output_fds[0]);
+    posix::FileDescriptor output_write(output_fds[1]);
+    if (::fcntl(output_read.get(), F_SETFD, FD_CLOEXEC) < 0 || ::fcntl(output_write.get(), F_SETFD, FD_CLOEXEC) < 0) {
+        const auto saved = errno;
+        ::unlink(path.c_str());
+        errno = saved;
+        return io_error("configure job output pipe");
+    }
     posix::FileDescriptor input;
     posix::FileDescriptor child_input;
     if (spec.interactive) {
@@ -372,8 +465,8 @@ Result<JobId> PosixJobs::start(const JobSpec& spec) {
         posix::reset_child_signals();
         if (::setpgid(0, 0) < 0 || ::fchdir(directory_.get()) < 0 ||
             (!spec.directory.empty() && ::chdir(spec.directory.c_str()) < 0) ||
-            ::dup2(child_input.get(), STDIN_FILENO) < 0 || ::dup2(log.get(), STDOUT_FILENO) < 0 ||
-            ::dup2(log.get(), STDERR_FILENO) < 0)
+            ::dup2(child_input.get(), STDIN_FILENO) < 0 || ::dup2(output_write.get(), STDOUT_FILENO) < 0 ||
+            ::dup2(output_write.get(), STDERR_FILENO) < 0)
             ::_exit(126);
         environ = envp.data();
         ::execvp(argv[0], argv.data());
@@ -381,8 +474,31 @@ Result<JobId> PosixJobs::start(const JobSpec& spec) {
     }
     ::setpgid(pid, pid);
     register_child_group(pid);
-    jobs_.emplace(id, Job{pid, arguments, std::move(log), std::move(input), path, std::nullopt});
-    (void)write_record(record_path(jobs_.at(id)), process_record(pid));
+    output_write.reset();
+    Job job;
+    job.pid = pid;
+    job.arguments = arguments;
+    job.log = std::move(log);
+    job.input = std::move(input);
+    job.path = path;
+    job.capture = std::make_shared<OutputCaptureState>();
+    auto& started = jobs_.emplace(id, std::move(job)).first->second;
+    try {
+        started.output =
+            std::jthread([output = std::move(output_read), log_fd = started.log.get(), pid,
+                          max_bytes = options_.max_log_bytes, capture = started.capture](std::stop_token stop) mutable {
+                capture_output(stop, std::move(output), log_fd, pid, max_bytes, capture);
+            });
+    } catch (const std::system_error& error) {
+        ::kill(-pid, SIGKILL);
+        unregister_child_group(pid);
+        while (::waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {
+        }
+        ::unlink(path.c_str());
+        jobs_.erase(id);
+        return failure("io", "start job output reader: " + std::string(error.what()));
+    }
+    (void)write_record(record_path(started), process_record(pid));
     return id;
 }
 

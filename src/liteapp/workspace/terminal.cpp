@@ -133,23 +133,40 @@ Result<std::int64_t> Terminals::open(TerminalSize size, TerminalCallbacks callba
             if (count <= 0) break;
             if (callbacks.output && !callbacks.output({buffer.data(), static_cast<std::size_t>(count)})) break;
         }
-        ::kill(pty->pid, SIGHUP);
-        int status = 0;
-        for (int attempt = 0; attempt < 20 && ::waitpid(pty->pid, &status, WNOHANG) == 0; ++attempt)
+        ::kill(-pty->pid, SIGHUP);
+        siginfo_t exited{};
+        bool leader_exited = false;
+        for (int attempt = 0; attempt < 20; ++attempt) {
+            const auto result = ::waitid(P_PID, static_cast<id_t>(pty->pid), &exited, WEXITED | WNOHANG | WNOWAIT);
+            if (result == 0) {
+                if (exited.si_pid != 0) {
+                    leader_exited = true;
+                    break;
+                }
+            } else if (errno != EINTR) {
+                break;
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        if (::waitpid(pty->pid, &status, WNOHANG) == 0) {
-            ::kill(pty->pid, SIGKILL);
-            ::waitpid(pty->pid, &status, 0);
         }
+        if (!leader_exited) {
+            ::kill(-pty->pid, SIGKILL);
+            while (::waitid(P_PID, static_cast<id_t>(pty->pid), &exited, WEXITED | WNOWAIT) < 0 && errno == EINTR) {
+            }
+        }
+        int status = 0;
         {
             const std::lock_guard lock(mutex_);
             terminals_.erase(id);
         }
+        pid_t reaped = -1;
+        do {
+            reaped = ::waitpid(pty->pid, &status, 0);
+        } while (reaped < 0 && errno == EINTR);
         {
             const std::lock_guard writer(pty->write_mutex);
             ::close(std::exchange(pty->fd, -1));
         }
-        if (callbacks.exited) callbacks.exited(WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+        if (callbacks.exited) callbacks.exited(reaped < 0 ? -1 : WIFEXITED(status) ? WEXITSTATUS(status) : -1);
         finished_flag->store(true);
     });
     readers_.push_back(std::move(reader));
@@ -202,7 +219,7 @@ void Terminals::close_all() {
     {
         const std::lock_guard lock(mutex_);
         stopping_ = true;
-        for (const auto& [id, pty] : terminals_) ::kill(pty->pid, SIGHUP);
+        for (const auto& [id, pty] : terminals_) ::kill(-pty->pid, SIGHUP);
         readers.swap(readers_);
     }
     readers.clear();

@@ -7,7 +7,9 @@
 #include <cerrno>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <span>
+#include <thread>
 #include <utility>
 
 #if defined(__unix__) || defined(__APPLE__)
@@ -100,6 +102,11 @@ std::unexpected<Error> io_error(std::string operation) {
     return failure("io", std::move(operation) + ": " + std::strerror(errno));
 }
 
+std::unexpected<Error> path_error(std::string operation) {
+    const auto error = errno;
+    return failure(error == ENOENT ? "not_found" : "io", std::move(operation) + ": " + std::strerror(error));
+}
+
 std::int64_t modified_ns(const struct stat& info) {
 #if defined(__APPLE__)
     return static_cast<std::int64_t>(info.st_mtimespec.tv_sec) * 1000000000 + info.st_mtimespec.tv_nsec;
@@ -114,15 +121,16 @@ std::int64_t modified_ns(const struct stat& info) {
 struct Workspace::State {
     std::filesystem::path root;
     Options options;
+    mutable std::mutex write_mutex;
 #if defined(LITEAPP_WORKSPACE_POSIX)
     Fd descriptor;
 
     Result<Fd> directory(std::span<const std::string> parts) const {
         Fd current(::openat(descriptor.get(), ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
-        if (current.get() < 0) return io_error("open workspace");
+        if (current.get() < 0) return path_error("open workspace");
         for (const auto& part : parts) {
             Fd next(::openat(current.get(), part.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
-            if (next.get() < 0) return io_error("open directory " + part);
+            if (next.get() < 0) return path_error("open directory " + part);
             current = std::move(next);
         }
         return current;
@@ -133,7 +141,7 @@ struct Workspace::State {
         auto parent = directory(parts.first(parts.size() - 1));
         if (!parent) return std::unexpected(parent.error());
         Fd file(::openat(parent->get(), parts.back().c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
-        if (file.get() < 0) return io_error("open file");
+        if (file.get() < 0) return path_error("open file");
         struct stat info{};
         if (::fstat(file.get(), &info) < 0) return io_error("stat file");
         if (!S_ISREG(info.st_mode)) return invalid("not a regular file");
@@ -322,6 +330,7 @@ Result<std::int64_t> Workspace::write(
     std::string_view content,
     std::optional<std::int64_t> expected_modified_ns,
     std::stop_token stop) const {
+    const std::lock_guard lock(state_->write_mutex);
     if (stop.stop_requested()) return cancelled();
     const auto& reserved = state_->options.temporary_prefix;
     auto parts = components(path, false, reserved);
@@ -436,6 +445,23 @@ Result<CommandResult> Workspace::execute(const std::vector<std::string>& argumen
         const auto room = limits.max_command_output - std::min(limits.max_command_output, result.output.size());
         result.output.append(buffer.data(), std::min(room, static_cast<std::size_t>(count)));
         result.truncated = result.truncated || static_cast<std::size_t>(count) > room;
+    }
+    for (;;) {
+        if (stop.stop_requested()) {
+            stopped = true;
+            break;
+        }
+        siginfo_t exited{};
+        if (::waitid(P_PID, static_cast<id_t>(pid), &exited, WEXITED | WNOHANG | WNOWAIT) < 0) {
+            if (errno == EINTR) continue;
+            return io_error("wait for command");
+        }
+        if (exited.si_pid != 0) break;
+        if (std::chrono::steady_clock::now() >= deadline) {
+            result.timed_out = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     // Kill the whole process group so background children do not outlive a finished or stopped call. The unreaped
     // leader reserves the group ID, so the group is killed and unregistered before the reap.

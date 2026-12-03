@@ -49,19 +49,42 @@ marked.use({
 });
 
 // Where an unfinished fenced code block or display formula starts in `source`; streaming holds it back as raw text.
+function stripBlockquotePrefixes(source) {
+    let line = source;
+    let prefixLength = 0;
+    let depth = 0;
+    for (;;) {
+        const prefix = /^ {0,3}>[ \t]?/.exec(line);
+        if (!prefix) return {line, prefixLength, depth};
+        line = line.slice(prefix[0].length);
+        prefixLength += prefix[0].length;
+        depth++;
+    }
+}
+
 export function unfinishedBlock(source) {
     let offset = 0;
     let fence = null;
     let math = null;
     let codeSpan = 0;
-    for (const line of source.split(/(?<=\n)/)) {
+    for (const sourceLine of source.split(/(?<=\n)/)) {
+        const {line, prefixLength, depth} = stripBlockquotePrefixes(sourceLine);
+        const lineOffset = offset + prefixLength;
         const marker = /^ {0,3}(`{3,}|~{3,})([^\n]*)\n?$/.exec(line);
+        let closedFence = false;
         if (fence) {
             const close = /^ {0,3}(`{3,}|~{3,})[ \t]*\r?\n?$/.exec(line);
-            if (close && close[1][0] === fence.delimiter && close[1].length >= fence.length) fence = null;
-        } else if (marker && (!marker[1].startsWith('`') || !marker[2].includes('`'))) {
-            fence = {delimiter: marker[1][0], length: marker[1].length, start: offset};
-        } else {
+            if (depth < fence.quoteDepth) {
+                fence = null;
+            } else if (depth === fence.quoteDepth && close && close[1][0] === fence.delimiter &&
+                       close[1].length >= fence.length) {
+                fence = null;
+                closedFence = true;
+            }
+        }
+        if (!fence && !closedFence && marker && (!marker[1].startsWith('`') || !marker[2].includes('`'))) {
+            fence = {delimiter: marker[1][0], length: marker[1].length, start: offset, quoteDepth: depth};
+        } else if (!fence && !closedFence) {
             for (let index = 0; index < line.length;) {
                 if (codeSpan) {
                     let close = index;
@@ -86,7 +109,7 @@ export function unfinishedBlock(source) {
                     if (line[index + 1] === '[' || line[index + 1] === ']') {
                         const delimiter = line.slice(index, index + 2);
                         if (delimiter === '\\[' && !math)
-                            math = {close: '\\]', start: offset + index};
+                            math = {close: '\\]', start: lineOffset + index};
                         else if (delimiter === '\\]' && math?.close === '\\]') math = null;
                         index += 2;
                     } else {
@@ -119,7 +142,7 @@ export function unfinishedBlock(source) {
                     continue;
                 }
                 if (line.startsWith('$$', index)) {
-                    if (!math) math = {close: '$$', start: offset + index};
+                    if (!math) math = {close: '$$', start: lineOffset + index};
                     else if (math.close === '$$') math = null;
                     index += 2;
                     continue;
@@ -127,7 +150,7 @@ export function unfinishedBlock(source) {
                 index++;
             }
         }
-        offset += line.length;
+        offset += sourceLine.length;
     }
     if (fence) return {kind: 'code', start: fence.start};
     return math ? {kind: 'math', start: math.start} : null;

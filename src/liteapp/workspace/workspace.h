@@ -60,8 +60,9 @@ struct CommandResult {
 // Absolute paths, "..", ".git" and the temporary prefix are rejected. execute() runs programs with the user's
 // privileges; it is not a sandbox.
 //
-// Error codes: "invalid" (path or argument), "io" (operating-system failure), "conflict" (changed on disk since
-// read), "binary" (not UTF-8 text), "too_large", "cancelled", and "unsupported" (platform without POSIX *at APIs).
+// Error codes: "invalid" (path or argument), "not_found" (missing path), "io" (operating-system failure),
+// "conflict" (changed on disk since read), "binary" (not UTF-8 text), "too_large", "cancelled", and "unsupported"
+// (platform without POSIX *at APIs).
 class Workspace {
 public:
     [[nodiscard]] static Result<Workspace> open(const std::filesystem::path& root, Options options = {});

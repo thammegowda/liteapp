@@ -24,7 +24,7 @@ export class TerminalPanel {
     #host;
     #onReveal;
     #panel;
-    #session = null;  // {id, abort}
+    #session = null;  // {id, abort, inputQueue}
     #splitter;
     #terminal = null;
 
@@ -72,7 +72,12 @@ export class TerminalPanel {
         this.#terminal.loadAddon(this.#fit);
         this.#terminal.open(this.#host);
         this.#terminal.onData(data => {
-            if (this.#session?.id) this.#call('terminal.input', {id: this.#session.id, data}).catch(() => {});
+            const session = this.#session;
+            if (!session?.id) return;
+            session.inputQueue = session.inputQueue.then(() => {
+                if (this.#session === session)
+                    return this.#call('terminal.input', {id: session.id, data});
+            }).catch(() => {});
         });
         this.#terminal.onResize(({cols, rows}) => {
             if (this.#session?.id) this.#call('terminal.resize', {id: this.#session.id, cols, rows}).catch(() => {});
@@ -81,7 +86,7 @@ export class TerminalPanel {
     }
 
     #start() {
-        const current = {id: null, abort: new AbortController()};
+        const current = {id: null, abort: new AbortController(), inputQueue: Promise.resolve()};
         this.#session = current;
         this.#fit.fit();
         this.#call('terminal.open', {cols: this.#terminal.cols, rows: this.#terminal.rows}, {

@@ -53,7 +53,7 @@ export class Connection {
                             this.#channel = null;
                         }
                         onError(error);
-                        return;
+                        continue;
                     }
                 }
             });

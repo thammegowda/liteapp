@@ -27,6 +27,9 @@ test('streaming holds back unfinished code blocks and display formulas', () => {
         'a fence with info text does not close a code block');
     assert.equal(unfinishedBlock('```\n```  \n'), null, 'a whitespace-only fence closes a code block');
     assert.equal(unfinishedBlock('```\r\n```\t\r\n'), null, 'CRLF whitespace-only fences close code blocks');
+    assert.deepEqual(unfinishedBlock('> ```js\n> const value = 1;\n'), {kind: 'code', start: 0});
+    assert.deepEqual(unfinishedBlock('> > ~~~\n> > code\n'), {kind: 'code', start: 0});
+    assert.equal(unfinishedBlock('> ```\n> code\n> ```\n'), null);
     assert.equal(unfinishedBlock('```\n$$ inside code\n```\n'), null, 'math markers inside code are ignored');
     assert.deepEqual(unfinishedBlock('Text\n$$\nx^2\n'), {kind: 'math', start: 5});
     assert.equal(unfinishedBlock('$$\nx^2\n$$\n'), null);

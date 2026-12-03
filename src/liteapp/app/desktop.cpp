@@ -124,6 +124,7 @@ Result<void> run_desktop_application(HttpServer& server, DesktopApplicationOptio
     }
     const bool show = !options.development && options.open_window && local_display();
     const bool window = show && platform::webview_window_supported();
+    std::atomic_bool stop_started{false};
     std::optional<StopSignals> signals;
 #if defined(_WIN32)
     // Keep a console-control watcher even when WebView2 is attempted: a failed window launch falls back to the
@@ -136,7 +137,8 @@ Result<void> run_desktop_application(HttpServer& server, DesktopApplicationOptio
     if (!port) return std::unexpected(port.error());
     auto running = server.start();
     if (!running) return std::unexpected(running.error());
-    const auto stop = [&server, &options] {
+    const auto stop = [&server, &options, &stop_started] {
+        if (stop_started.exchange(true)) return;
         if (options.on_stopping) options.on_stopping();
         server.stop();
     };

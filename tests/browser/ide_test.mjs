@@ -146,6 +146,7 @@ test('file tree supports keyboard movement and activation', async () => {
     await tree.refresh();
     const [directory, file] = treeElement.querySelectorAll('[role="treeitem"]');
     assert.equal(directory.getAttribute('aria-expanded'), 'false');
+    assert.equal(directory.getAttribute('aria-owns'), directory.nextElementSibling.id);
     assert.equal(directory.tabIndex, 0);
 
     directory.dispatch('keydown', {key: 'ArrowDown'});
@@ -304,12 +305,16 @@ test('terminal retries failed opens without allowing stale failures to clear the
         .replace("import {FitAddon} from '../libs/xterm/addon-fit.mjs';", '')
         .replace('export class TerminalPanel', 'class TerminalPanel');
     class Terminal {
+        static instances = [];
         cols = 80;
         rows = 24;
         options = {};
         dataListener = null;
         resizeListener = null;
-        constructor() { this.buffer = ''; }
+        constructor() {
+            this.buffer = '';
+            Terminal.instances.push(this);
+        }
         loadAddon() {}
         open() {}
         onData(listener) { this.dataListener = listener; }
@@ -355,4 +360,35 @@ test('terminal retries failed opens without allowing stale failures to clear the
     await new Promise(resolve => setImmediate(resolve));
     restarted.toggle(true);
     assert.equal(request, 2);
+
+    const sent = [];
+    const replies = [];
+    const orderedPanel = new MockElement();
+    orderedPanel.hidden = true;
+    const ordered = new Panel({
+        call: (method, payload, options) => {
+            if (method === 'terminal.open') {
+                options.onEvent({type: 'opened', payload: {id: 100 + sent.length}});
+                return new Promise(() => {});
+            }
+            sent.push(payload);
+            const reply = deferred();
+            replies.push(reply);
+            return reply.promise;
+        },
+        panel: orderedPanel, host: new MockElement(), theme: {onChange() {}},
+    });
+    ordered.toggle(true);
+    const emulator = Terminal.instances.at(-1);
+    emulator.dataListener('old-first');
+    emulator.dataListener('old-second');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(sent.map(({data}) => data), ['old-first']);
+    ordered.restart();
+    emulator.dataListener('new-session');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(sent.map(({data}) => data), ['old-first', 'new-session']);
+    replies[0].resolve({});
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(sent.map(({data}) => data), ['old-first', 'new-session']);
 });
