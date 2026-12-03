@@ -34,8 +34,16 @@ struct Terminals::Pty {
     std::mutex write_mutex;
 };
 
+struct Terminals::Reader {
+    std::shared_ptr<std::atomic<bool>> finished;
+    std::jthread thread;
+};
+
 #if defined(LITEAPP_TERMINAL_POSIX)
 namespace {
+
+constexpr std::size_t MAX_INPUT_BYTES = 64U * 1024U;
+constexpr auto INPUT_TIMEOUT = std::chrono::seconds{2};
 
 winsize window(TerminalSize size) {
     return {.ws_row = static_cast<unsigned short>(std::clamp(size.rows, 2, 500)),
@@ -60,7 +68,20 @@ std::shared_ptr<Terminals::Pty> Terminals::find(std::int64_t id) {
 #if defined(LITEAPP_TERMINAL_POSIX)
 
 Result<std::int64_t> Terminals::open(TerminalSize size, TerminalCallbacks callbacks) {
-    if (stopping_) return std::unexpected(Error{"closed", "terminals are shutting down"});
+    std::vector<std::unique_ptr<Reader>> finished;
+    {
+        const std::lock_guard lock(mutex_);
+        for (auto it = readers_.begin(); it != readers_.end();) {
+            if ((*it)->finished->load()) {
+                finished.push_back(std::move(*it));
+                it = readers_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    finished.clear();
+
     auto dimensions = window(size);
     // Everything the child needs is prepared before fork: only async-signal-safe calls may follow it.
     const char* shell = std::getenv("SHELL");
@@ -76,6 +97,8 @@ Result<std::int64_t> Terminals::open(TerminalSize size, TerminalCallbacks callba
     const std::string directory = directory_.string();
     char* argv[] = {const_cast<char*>(program.c_str()), nullptr};
     auto pty = std::make_shared<Pty>();
+    std::unique_lock registry(mutex_);
+    if (stopping_) return std::unexpected(Error{"closed", "terminals are shutting down"});
     pty->pid = ::forkpty(&pty->fd, nullptr, nullptr, &dimensions);
     if (pty->pid < 0) return std::unexpected(Error{"io", "cannot open a pseudo-terminal"});
     if (pty->pid == 0) {
@@ -85,10 +108,19 @@ Result<std::int64_t> Terminals::open(TerminalSize size, TerminalCallbacks callba
         ::_exit(127);
     }
     ::fcntl(pty->fd, F_SETFD, FD_CLOEXEC);
+    const auto flags = ::fcntl(pty->fd, F_GETFL);
+    if (flags < 0 || ::fcntl(pty->fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        ::kill(pty->pid, SIGHUP);
+        ::waitpid(pty->pid, nullptr, 0);
+        ::close(std::exchange(pty->fd, -1));
+        return std::unexpected(Error{"io", "cannot configure pseudo-terminal input"});
+    }
     const auto id = ++next_id_;
-    const std::lock_guard lock(mutex_);
     terminals_[id] = pty;
-    threads_.emplace_back([this, id, pty, callbacks = std::move(callbacks)] {
+    auto finished_flag = std::make_shared<std::atomic<bool>>(false);
+    auto reader = std::make_unique<Reader>();
+    reader->finished = finished_flag;
+    reader->thread = std::jthread([this, id, pty, callbacks = std::move(callbacks), finished_flag] {
         std::array<char, 16384> buffer{};
         while (!stopping_ && (!callbacks.active || callbacks.active())) {
             pollfd ready{.fd = pty->fd, .events = POLLIN, .revents = 0};
@@ -97,6 +129,7 @@ Result<std::int64_t> Terminals::open(TerminalSize size, TerminalCallbacks callba
             if (polled <= 0) continue;
             const auto count = ::read(pty->fd, buffer.data(), buffer.size());
             if (count < 0 && errno == EINTR) continue;
+            if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) continue;
             if (count <= 0) break;
             if (callbacks.output && !callbacks.output({buffer.data(), static_cast<std::size_t>(count)})) break;
         }
@@ -117,18 +150,38 @@ Result<std::int64_t> Terminals::open(TerminalSize size, TerminalCallbacks callba
             ::close(std::exchange(pty->fd, -1));
         }
         if (callbacks.exited) callbacks.exited(WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+        finished_flag->store(true);
     });
+    readers_.push_back(std::move(reader));
     return id;
 }
 
-Result<void> Terminals::write(std::int64_t id, std::string_view data) {
+Result<void> Terminals::write(
+    std::int64_t id, std::string_view data, const std::function<bool()>& cancelled) {
+    if (data.size() > MAX_INPUT_BYTES)
+        return std::unexpected(Error{"too_large", "terminal input exceeds 65536 bytes"});
     auto pty = find(id);
     if (!pty) return std::unexpected(Error{"closed", "terminal is closed"});
     const std::lock_guard lock(pty->write_mutex);
     if (pty->fd < 0) return std::unexpected(Error{"closed", "terminal is closed"});
+    const auto deadline = std::chrono::steady_clock::now() + INPUT_TIMEOUT;
     while (!data.empty()) {
+        if (cancelled && cancelled()) return std::unexpected(Error{"cancelled", "terminal input was cancelled"});
         const auto count = ::write(pty->fd, data.data(), data.size());
         if (count < 0 && errno == EINTR) continue;
+        if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - std::chrono::steady_clock::now());
+            if (remaining <= std::chrono::milliseconds::zero())
+                return std::unexpected(Error{"timeout", "terminal input timed out"});
+            pollfd ready{.fd = pty->fd, .events = POLLOUT, .revents = 0};
+            const auto wait = ::poll(
+                &ready, 1, static_cast<int>(std::min(remaining, std::chrono::milliseconds{100}).count()));
+            if (wait < 0 && errno != EINTR) return std::unexpected(Error{"closed", "terminal is closed"});
+            if (ready.revents & (POLLERR | POLLHUP | POLLNVAL))
+                return std::unexpected(Error{"closed", "terminal is closed"});
+            continue;
+        }
         if (count <= 0) return std::unexpected(Error{"closed", "terminal is closed"});
         data.remove_prefix(static_cast<std::size_t>(count));
     }
@@ -145,17 +198,14 @@ Result<void> Terminals::resize(std::int64_t id, TerminalSize size) {
 }
 
 void Terminals::close_all() {
+    std::vector<std::unique_ptr<Reader>> readers;
     {
         const std::lock_guard lock(mutex_);
+        stopping_ = true;
         for (const auto& [id, pty] : terminals_) ::kill(pty->pid, SIGHUP);
+        readers.swap(readers_);
     }
-    stopping_ = true;
-    std::vector<std::jthread> threads;
-    {
-        const std::lock_guard lock(mutex_);
-        threads.swap(threads_);
-    }
-    threads.clear();
+    readers.clear();
 }
 
 #else
@@ -163,7 +213,7 @@ void Terminals::close_all() {
 Result<std::int64_t> Terminals::open(TerminalSize, TerminalCallbacks) {
     return std::unexpected(Error{"unsupported", "terminals require POSIX pseudo-terminals"});
 }
-Result<void> Terminals::write(std::int64_t, std::string_view) {
+Result<void> Terminals::write(std::int64_t, std::string_view, const std::function<bool()>&) {
     return std::unexpected(Error{"unsupported", "terminals require POSIX pseudo-terminals"});
 }
 Result<void> Terminals::resize(std::int64_t, TerminalSize) {

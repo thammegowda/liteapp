@@ -9,6 +9,7 @@
 
 #include "liteapp/process/child_groups.h"
 #include "liteapp/process/jobs.h"
+#include "liteapp/core/posix.h"
 #include "support.h"
 
 #if defined(__unix__) || defined(__APPLE__)
@@ -100,6 +101,27 @@ TEST(FrameworkProcess, KillChildGroupsStopsRunningJobs) {
         if (!exit_code) std::this_thread::sleep_for(std::chrono::milliseconds{20});
     }
     EXPECT_EQ(exit_code, 128 + SIGKILL);
+}
+
+TEST(FrameworkProcess, ChildSignalResetRestoresTerminationDefaults) {
+    const auto child = ::fork();
+    ASSERT_GE(child, 0);
+    if (child == 0) {
+        struct sigaction ignored{};
+        ignored.sa_handler = SIG_IGN;
+        sigemptyset(&ignored.sa_mask);
+        ::sigaction(SIGINT, &ignored, nullptr);
+        ::sigaction(SIGTERM, &ignored, nullptr);
+        liteapp::posix::reset_child_signals();
+        struct sigaction interrupt{}, terminate{};
+        ::sigaction(SIGINT, nullptr, &interrupt);
+        ::sigaction(SIGTERM, nullptr, &terminate);
+        ::_exit(interrupt.sa_handler == SIG_DFL && terminate.sa_handler == SIG_DFL ? 0 : 1);
+    }
+    int status = 0;
+    ASSERT_EQ(::waitpid(child, &status, 0), child);
+    ASSERT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(WEXITSTATUS(status), 0);
 }
 
 // A process killed without running destructors leaves its jobs running; the next Jobs::open stops them.

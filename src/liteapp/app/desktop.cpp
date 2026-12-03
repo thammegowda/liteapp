@@ -39,8 +39,8 @@ public:
 
 #if defined(_WIN32)
     StopSignals() {
-        state_ = WAITING;
-        SetConsoleCtrlHandler(&StopSignals::request, TRUE);
+        state_.store(WAITING);
+        registered_ = SetConsoleCtrlHandler(&StopSignals::request, TRUE) != FALSE;
     }
     ~StopSignals() {
         if (watcher_.joinable()) {
@@ -49,7 +49,7 @@ public:
             state_.notify_all();
             watcher_.join();
         }
-        SetConsoleCtrlHandler(&StopSignals::request, FALSE);
+        if (registered_) SetConsoleCtrlHandler(&StopSignals::request, FALSE);
     }
     void watch(std::function<void()> on_signal) {
         watcher_ = std::thread([on_signal = std::move(on_signal)] {
@@ -60,12 +60,16 @@ public:
 
 private:
     enum : int { WAITING, REQUESTED, CANCELLED };
-    static BOOL WINAPI request(DWORD) {
+    static BOOL WINAPI request(DWORD event) {
+        if (event != CTRL_C_EVENT && event != CTRL_BREAK_EVENT && event != CTRL_CLOSE_EVENT &&
+            event != CTRL_LOGOFF_EVENT && event != CTRL_SHUTDOWN_EVENT)
+            return FALSE;
         int waiting = WAITING;
         state_.compare_exchange_strong(waiting, REQUESTED);
         state_.notify_all();
         return TRUE;
     }
+    bool registered_{false};
     static inline std::atomic<int> state_{WAITING};
 #else
     StopSignals() {
@@ -121,7 +125,13 @@ Result<void> run_desktop_application(HttpServer& server, DesktopApplicationOptio
     const bool show = !options.development && options.open_window && local_display();
     const bool window = show && platform::webview_window_supported();
     std::optional<StopSignals> signals;
+#if defined(_WIN32)
+    // Keep a console-control watcher even when WebView2 is attempted: a failed window launch falls back to the
+    // headless server and still needs a way to stop it.
+    signals.emplace();
+#else
     if (!window) signals.emplace();
+#endif
     const auto port = server.bind();
     if (!port) return std::unexpected(port.error());
     auto running = server.start();

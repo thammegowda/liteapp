@@ -16,6 +16,7 @@
 #include "liteapp/service/event_hub.h"
 #include "liteapp/workspace/git.h"
 #include "liteapp/workspace/services.h"
+#include "liteapp/workspace/terminal.h"
 #include "liteapp/workspace/workspace.h"
 #include "support.h"
 
@@ -83,6 +84,13 @@ public:
             if (message.value("id", "") == id && message.value("type", "") == "output")
                 text += liteapp::base64_decode(message["payload"]["data"].get<std::string>()).value_or("");
         return text;
+    }
+
+    std::string first_type(const std::string& id) {
+        const std::lock_guard lock(mutex_);
+        for (const auto& message : messages_)
+            if (message.value("id", "") == id) return message.value("type", "");
+        return {};
     }
 
 private:
@@ -218,8 +226,36 @@ TEST(FrameworkWorkspace, ReportsGitChanges) {
     EXPECT_EQ(changes, (std::map<std::string, std::string>{
                            {"fresh.txt", "untracked"}, {"kept.txt", "modified"}, {"removed.txt", "deleted"}}))
         << "paths are relative to the workspace, not the repository";
-    EXPECT_EQ(repository->head_text("kept.txt"), "old\n");
+    EXPECT_EQ(repository->head_text("kept.txt"), std::optional<std::string>{"old\n"});
     EXPECT_FALSE(repository->head_text("fresh.txt"));
+
+    write_file(root / "sub/binary.txt", std::string("old\0data", 8));
+    ASSERT_EQ(std::system((git + "add -A && " + git + "commit -qm binary").c_str()), 0);
+    write_file(root / "sub/binary.txt", "now text\n");
+    auto binary_workspace = Workspace::open(root / "sub");
+    ASSERT_TRUE(binary_workspace);
+    liteapp::workspace::WorkspaceServices services(*binary_workspace);
+    liteapp::ServiceRouter router;
+    services.register_methods(router);
+    Client client(router);
+    client.send("binary-diff", "git.diff", {{"path", "binary.txt"}});
+    const auto binary_diff = client.wait("binary-diff");
+    EXPECT_EQ(binary_diff["type"], "error");
+    EXPECT_EQ(binary_diff["payload"]["code"], "binary");
+}
+
+TEST(FrameworkWorkspace, TerminalInputCanBeCancelledAndShutdownIsFinal) {
+    TemporaryDirectory directory;
+    liteapp::workspace::Terminals terminals(directory.path);
+    auto opened = terminals.open({}, {});
+    ASSERT_TRUE(opened) << opened.error().message;
+    const auto cancelled = terminals.write(*opened, "input", [] { return true; });
+    ASSERT_FALSE(cancelled);
+    EXPECT_EQ(cancelled.error().code, "cancelled");
+    terminals.close_all();
+    const auto reopened = terminals.open({}, {});
+    ASSERT_FALSE(reopened);
+    EXPECT_EQ(reopened.error().code, "closed");
 }
 
 TEST(FrameworkWorkspace, ServesFilesGitAndTerminals) {
@@ -255,6 +291,12 @@ TEST(FrameworkWorkspace, ServesFilesGitAndTerminals) {
     client.send("shell", "terminal.open", {{"cols", 80}, {"rows", 24}});
     const auto opened = client.wait("shell", "opened");
     ASSERT_TRUE(opened.contains("payload")) << "terminal did not open";
+    EXPECT_EQ(client.first_type("shell"), "opened") << "output must not precede the terminal ID";
+    client.send("oversized", "terminal.input",
+                {{"id", opened["payload"]["id"]}, {"data", std::string(65537, 'x')}});
+    const auto oversized = client.wait("oversized");
+    EXPECT_EQ(oversized["type"], "error");
+    EXPECT_EQ(oversized["payload"]["code"], "too_large");
     client.send("input", "terminal.input", {{"id", opened["payload"]["id"]}, {"data", "echo liteapp-$((40+2))\n"}});
     for (int attempt = 0; attempt < 200 && client.output("shell").find("liteapp-42") == std::string::npos; ++attempt)
         std::this_thread::sleep_for(std::chrono::milliseconds{25});

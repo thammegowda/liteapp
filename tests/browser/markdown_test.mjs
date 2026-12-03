@@ -23,8 +23,15 @@ test('recognizes LaTeX delimiters but leaves prices and code alone', () => {
 test('streaming holds back unfinished code blocks and display formulas', () => {
     assert.equal(unfinishedBlock('Done.\n'), null);
     assert.deepEqual(unfinishedBlock('Intro\n```js\nconst a = 1;\n'), {kind: 'code', start: 6});
+    assert.deepEqual(unfinishedBlock('```\n```js\n'), {kind: 'code', start: 0},
+        'a fence with info text does not close a code block');
+    assert.equal(unfinishedBlock('```\n```  \n'), null, 'a whitespace-only fence closes a code block');
+    assert.equal(unfinishedBlock('```\r\n```\t\r\n'), null, 'CRLF whitespace-only fences close code blocks');
     assert.equal(unfinishedBlock('```\n$$ inside code\n```\n'), null, 'math markers inside code are ignored');
     assert.deepEqual(unfinishedBlock('Text\n$$\nx^2\n'), {kind: 'math', start: 5});
     assert.equal(unfinishedBlock('$$\nx^2\n$$\n'), null);
     assert.deepEqual(unfinishedBlock('See \\[ a'), {kind: 'math', start: 4});
+    assert.equal(unfinishedBlock('Use `$$` for math.\nNext paragraph.\n'), null, 'math markers in inline code are ignored');
+    assert.equal(unfinishedBlock('Use \\$$ as text.\nNext paragraph.\n'), null, 'escaped math markers are ignored');
+    assert.equal(unfinishedBlock('`code\n$$\ncode`\n'), null, 'math markers in multiline code spans are ignored');
 });

@@ -2,6 +2,8 @@
 // (unified) diffs. Talks to the fs.read / fs.write / git.diff service methods of liteapp::workspace.
 import * as cm from '../libs/codemirror/codemirror.mjs';
 
+let nextTabId = 0;
+
 function language(path) {
     const name = path.split('/').pop().toLowerCase();
     const extension = name.includes('.') ? name.split('.').pop() : name;
@@ -40,6 +42,8 @@ export class Editor {
         this.#call = call;
         this.#tabsElement = tabs;
         this.#area = area;
+        tabs.setAttribute('role', 'tablist');
+        tabs.setAttribute('aria-label', 'Open files');
         this.#welcome = welcome;
         this.#theme = theme;
         this.#onReveal = onReveal;
@@ -73,6 +77,7 @@ export class Editor {
         if (existing) return this.#show(existing);
         const tab = {kind: 'file', path, saved: '', modified: 0};
         this.#tabs.push(tab);
+        tab.tabId = `editor-tab-${++nextTabId}`;
         const element = this.#panel(tab);
         const body = document.createElement('div');
         body.className = 'editor-body';
@@ -152,6 +157,7 @@ export class Editor {
         if (existing) this.#close(existing);
         const tab = {kind: 'diff', key, path};
         this.#tabs.push(tab);
+        tab.tabId = `editor-tab-${++nextTabId}`;
         const note = document.createElement('span');
         note.className = 'pane-label';
         note.textContent = title ?? diff.label;
@@ -222,28 +228,56 @@ export class Editor {
         this.#tabsElement.replaceChildren(...this.#tabs.map(tab => {
             const element = document.createElement('div');
             element.className = 'tab' + (tab === this.#active ? ' active' : '') + (tab.kind === 'diff' ? ' diff' : '');
+            element.setAttribute('role', 'presentation');
             element.title = tab.path;
             const label = document.createElement('span');
+            label.id = tab.tabId;
+            label.dataset.tabId = tab.tabId;
+            label.setAttribute('role', 'tab');
+            label.setAttribute('aria-selected', `${tab === this.#active}`);
+            label.setAttribute('aria-controls', tab.element.id);
+            label.tabIndex = tab === this.#active ? 0 : -1;
             label.textContent = (tab.kind === 'diff' ? 'Δ ' : '') + tab.path.split('/').pop();
             const dirty = this.#dirty(tab);
             const state = document.createElement('button');
             state.className = 'tab-close' + (dirty ? ' dirty' : '');
             state.title = 'Close';
+            state.setAttribute('aria-label', `Close ${tab.path}`);
             state.textContent = dirty ? '●' : '×';
             state.addEventListener('click', event => { event.stopPropagation(); this.#close(tab); });
             element.append(label, state);
             element.addEventListener('click', () => this.#show(tab));
+            label.addEventListener('keydown', event => {
+                if (event.key === 'ArrowRight' || event.key === 'ArrowLeft' ||
+                    event.key === 'Home' || event.key === 'End') {
+                    event.preventDefault();
+                    const index = this.#tabs.indexOf(tab);
+                    const next = event.key === 'Home' ? 0 : event.key === 'End' ? this.#tabs.length - 1 :
+                        (index + (event.key === 'ArrowRight' ? 1 : -1) + this.#tabs.length) % this.#tabs.length;
+                    const target = this.#tabs[next];
+                    this.#show(target, false);
+                    this.#focusTab(target);
+                } else if (event.key === 'Enter' || event.key === ' ') {
+                    event.preventDefault();
+                    this.#show(tab, false);
+                    this.#focusTab(tab);
+                }
+            });
             element.addEventListener('auxclick', event => { if (event.button === 1) this.#close(tab); });
             return element;
         }));
         if (this.#welcome) this.#welcome.hidden = this.#tabs.length > 0;
     }
 
-    #show(tab) {
+    #show(tab, focusView = true) {
         this.#active = tab;
         for (const other of this.#tabs) other.element.hidden = other !== tab;
         this.#render();
-        tab.view?.focus?.();
+        if (focusView) tab.view?.focus?.();
+    }
+
+    #focusTab(tab) {
+        this.#tabsElement.querySelector(`[data-tab-id="${tab.tabId}"]`)?.focus();
     }
 
     #close(tab) {
@@ -261,6 +295,10 @@ export class Editor {
     #panel(tab, banner) {
         const element = document.createElement('div');
         element.className = 'editor-pane';
+        element.id = `editor-panel-${tab.tabId}`;
+        element.setAttribute('role', 'tabpanel');
+        element.setAttribute('aria-labelledby', tab.tabId);
+        element.tabIndex = 0;
         const header = document.createElement('div');
         header.className = 'pane-header';
         const path = document.createElement('span');
@@ -297,13 +335,18 @@ export class Editor {
                 [['Reload', () => this.#reload(tab, true)], ['Keep mine', () => this.#message(tab, '')]]);
             return;
         }
+        const contentBeforeRead = tab.view.state.doc.toString();
         try {
             const file = await this.#call('fs.read', {path: tab.path});
-            if (file.content !== tab.view.state.doc.toString())
+            const contentAfterRead = tab.view.state.doc.toString();
+            if (contentAfterRead === contentBeforeRead && file.content !== contentAfterRead)
                 tab.view.dispatch({changes: {from: 0, to: tab.view.state.doc.length, insert: file.content}});
             tab.saved = file.content;
             tab.modified = file.modified_ns;
-            this.#message(tab, '');
+            this.#message(tab, contentAfterRead === contentBeforeRead ? '' : 'Changed on disk.',
+                contentAfterRead === contentBeforeRead ? [] : [
+                    ['Reload', () => this.#reload(tab, true)], ['Keep mine', () => this.#message(tab, '')],
+                ]);
         } catch {
             this.#message(tab, 'The file was deleted or moved.');
         }

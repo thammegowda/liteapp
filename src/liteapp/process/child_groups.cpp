@@ -23,7 +23,9 @@ namespace {
 // Fixed slots of lock-free atomics, so the signal handler can read them without locks or allocation.
 constexpr std::size_t MAX_GROUPS = 1024;
 constinit std::array<std::atomic<int>, MAX_GROUPS> groups{};
+constinit std::atomic<unsigned int> active_scans{0};
 static_assert(std::atomic<int>::is_always_lock_free);
+static_assert(std::atomic<unsigned int>::is_always_lock_free);
 
 void on_fatal_signal(int signal) {
     kill_child_groups();
@@ -45,15 +47,22 @@ void unregister_child_group(int pgid) noexcept {
     if (pgid <= 1) return;
     for (auto& slot : groups) {
         int expected = pgid;
-        if (slot.compare_exchange_strong(expected, 0)) return;
+        if (slot.compare_exchange_strong(expected, 0)) {
+            // A scan that already observed this ID must finish before its leader can be reaped
+            // and the process-group ID reused.
+            while (active_scans.load() != 0) {}
+            return;
+        }
     }
 }
 
 void kill_child_groups() noexcept {
+    active_scans.fetch_add(1);
     for (auto& slot : groups) {
         const auto pgid = slot.load();
         if (pgid > 1) ::kill(-pgid, SIGKILL);
     }
+    active_scans.fetch_sub(1);
 }
 
 void kill_child_groups_on_fatal_signals() noexcept {

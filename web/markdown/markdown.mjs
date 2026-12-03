@@ -53,16 +53,78 @@ export function unfinishedBlock(source) {
     let offset = 0;
     let fence = null;
     let math = null;
+    let codeSpan = 0;
     for (const line of source.split(/(?<=\n)/)) {
-        const marker = /^ {0,3}(`{3,}|~{3,})[^\n]*\n?$/.exec(line);
-        if (marker) {
-            if (!fence) fence = {delimiter: marker[1][0], length: marker[1].length, start: offset};
-            else if (marker[1][0] === fence.delimiter && marker[1].length >= fence.length) fence = null;
-        } else if (!fence) {
-            for (const delimiter of line.matchAll(/\$\$|\\\[|\\\]/g)) {
-                if (!math && delimiter[0] !== '\\]')
-                    math = {close: delimiter[0] === '$$' ? '$$' : '\\]', start: offset + delimiter.index};
-                else if (math && delimiter[0] === math.close) math = null;
+        const marker = /^ {0,3}(`{3,}|~{3,})([^\n]*)\n?$/.exec(line);
+        if (fence) {
+            const close = /^ {0,3}(`{3,}|~{3,})[ \t]*\r?\n?$/.exec(line);
+            if (close && close[1][0] === fence.delimiter && close[1].length >= fence.length) fence = null;
+        } else if (marker && (!marker[1].startsWith('`') || !marker[2].includes('`'))) {
+            fence = {delimiter: marker[1][0], length: marker[1].length, start: offset};
+        } else {
+            for (let index = 0; index < line.length;) {
+                if (codeSpan) {
+                    let close = index;
+                    while (close < line.length) {
+                        if (line[close] !== '`') {
+                            close++;
+                            continue;
+                        }
+                        let end = close + 1;
+                        while (line[end] === '`') end++;
+                        if (end - close === codeSpan) {
+                            codeSpan = 0;
+                            index = end;
+                            break;
+                        }
+                        close = end;
+                    }
+                    if (codeSpan) break;
+                    continue;
+                }
+                if (line[index] === '\\') {
+                    if (line[index + 1] === '[' || line[index + 1] === ']') {
+                        const delimiter = line.slice(index, index + 2);
+                        if (delimiter === '\\[' && !math)
+                            math = {close: '\\]', start: offset + index};
+                        else if (delimiter === '\\]' && math?.close === '\\]') math = null;
+                        index += 2;
+                    } else {
+                        index += Math.min(2, line.length - index);
+                    }
+                    continue;
+                }
+                if (line[index] === '`') {
+                    let end = index + 1;
+                    while (line[end] === '`') end++;
+                    const length = end - index;
+                    let close = end;
+                    while (close < line.length) {
+                        if (line[close] !== '`') {
+                            close++;
+                            continue;
+                        }
+                        let closeEnd = close + 1;
+                        while (line[closeEnd] === '`') closeEnd++;
+                        if (closeEnd - close === length) {
+                            index = closeEnd;
+                            break;
+                        }
+                        close = closeEnd;
+                    }
+                    if (close >= line.length) {
+                        codeSpan = length;
+                        break;
+                    }
+                    continue;
+                }
+                if (line.startsWith('$$', index)) {
+                    if (!math) math = {close: '$$', start: offset + index};
+                    else if (math.close === '$$') math = null;
+                    index += 2;
+                    continue;
+                }
+                index++;
             }
         }
         offset += line.length;

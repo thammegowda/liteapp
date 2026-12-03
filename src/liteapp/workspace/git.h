@@ -22,8 +22,10 @@ public:
 
     // Uncommitted changes under the workspace root (git status, including untracked files).
     [[nodiscard]] std::vector<GitChange> status() const;
-    // The committed text of a workspace path at HEAD; nullopt when the path is not in HEAD.
+    // The committed text of a workspace path at HEAD; nullopt when the path is not in HEAD or is binary.
     [[nodiscard]] std::optional<std::string> head_text(std::string_view path) const;
+    // Checked variant for callers that need to distinguish binary content from a missing path.
+    [[nodiscard]] Result<std::optional<std::string>> head_text_checked(std::string_view path) const;
 
 private:
     Git(Workspace workspace, std::string prefix);

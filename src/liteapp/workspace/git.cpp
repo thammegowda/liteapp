@@ -1,8 +1,47 @@
 #include "liteapp/workspace/git.h"
 
+#include <array>
 #include <utility>
 
 namespace liteapp::workspace {
+namespace {
+
+bool valid_utf8(std::string_view text) {
+    for (std::size_t index = 0; index < text.size();) {
+        const auto lead = static_cast<unsigned char>(text[index]);
+        if (lead == 0) return false;
+        if (lead < 0x80) {
+            ++index;
+            continue;
+        }
+        std::size_t length = 0;
+        std::uint32_t point = 0;
+        if ((lead & 0xE0U) == 0xC0U) {
+            length = 2;
+            point = lead & 0x1FU;
+        } else if ((lead & 0xF0U) == 0xE0U) {
+            length = 3;
+            point = lead & 0x0FU;
+        } else if ((lead & 0xF8U) == 0xF0U) {
+            length = 4;
+            point = lead & 0x07U;
+        } else {
+            return false;
+        }
+        if (index + length > text.size()) return false;
+        for (std::size_t offset = 1; offset < length; ++offset) {
+            const auto next = static_cast<unsigned char>(text[index + offset]);
+            if ((next & 0xC0U) != 0x80U) return false;
+            point = (point << 6U) | (next & 0x3FU);
+        }
+        constexpr std::array<std::uint32_t, 5> minimum{0, 0, 0x80, 0x800, 0x10000};
+        if (point < minimum[length] || point > 0x10FFFF || (point >= 0xD800 && point <= 0xDFFF)) return false;
+        index += length;
+    }
+    return true;
+}
+
+}  // namespace
 
 Git::Git(Workspace workspace, std::string prefix) : workspace_(std::move(workspace)), prefix_(std::move(prefix)) {}
 
@@ -43,10 +82,16 @@ std::vector<GitChange> Git::status() const {
 }
 
 std::optional<std::string> Git::head_text(std::string_view path) const {
+    auto text = head_text_checked(path);
+    return text ? *text : std::nullopt;
+}
+
+Result<std::optional<std::string>> Git::head_text_checked(std::string_view path) const {
     auto normalized = workspace_.normalize(path, false);
-    if (!normalized) return std::nullopt;
+    if (!normalized) return std::unexpected(normalized.error());
     auto old = workspace_.execute({"git", "show", "HEAD:./" + *normalized});
     if (!old || old->exit_code != 0 || old->truncated) return std::nullopt;
+    if (!valid_utf8(old->output)) return std::unexpected(Error{"binary", "binary file"});
     return std::move(old->output);
 }
 

@@ -1,7 +1,7 @@
 // A long-lived application connection: request/event calls, session-wide broadcast events, heartbeats and automatic
 // reconnection. By default it opens the desktop host's authenticated WebSocket; `open` can supply any transport
-// (a Worker, an Android port). After a drop (a port forwarder closing an idle socket, a laptop waking up) it reopens
-// the transport; the application then resynchronizes its state and calls subscribe() again.
+// (a Worker, an Android port). Transports without a `closed` promise can be used, but cannot be monitored for drops.
+// After a drop it reopens the transport; the application then resynchronizes its state and calls subscribe() again.
 import {RequestChannel} from '../transport/channel.mjs';
 import {connectWebSocket} from '../transport/websocket-transport.mjs';
 
@@ -24,21 +24,42 @@ export class Connection {
     }
 
     // Opens the socket. onClosed runs when it drops; onReconnected after a later attempt succeeds.
-    async connect({onClosed = () => {}, onReconnected = async () => {}} = {}) {
-        const watch = transport => transport.closed.then(async () => {
-            clearInterval(this.#heartbeat);
-            this.#channel = null;
-            onClosed();
-            for (let delay = 1000; ; delay = Math.min(delay * 2, 10000)) {
-                await new Promise(resolve => setTimeout(resolve, delay));
-                try {
-                    watch(await this.#open());
-                    await onReconnected();
-                    return;
-                } catch {}
-            }
-        });
-        watch(await this.#open());
+    async connect({
+        onClosed = () => {},
+        onReconnected = async () => {},
+        onError = error => console.error('Reconnection setup failed', error),
+    } = {}) {
+        const watch = (transport, channel) => {
+            if (!transport.closed || typeof transport.closed.then !== 'function') return;
+            transport.closed.then(async () => {
+                if (this.#channel !== channel) return;
+                this.#discard(channel);
+                this.#channel = null;
+                onClosed();
+                for (let delay = 1000; ; delay = Math.min(delay * 2, 10000)) {
+                    await new Promise(resolve => setTimeout(resolve, delay));
+                    let opened;
+                    try {
+                        opened = await this.#open();
+                    } catch {}
+                    if (!opened) continue;
+                    watch(opened.transport, opened.channel);
+                    try {
+                        await onReconnected();
+                        return;
+                    } catch (error) {
+                        if (this.#channel === opened.channel) {
+                            this.#discard(opened.channel);
+                            this.#channel = null;
+                        }
+                        onError(error);
+                        return;
+                    }
+                }
+            });
+        };
+        const opened = await this.#open();
+        watch(opened.transport, opened.channel);
     }
 
     call(method, payload = {}, options = {}) {
@@ -62,12 +83,27 @@ export class Connection {
 
     async #open() {
         const transport = await this.#options.open();
-        this.#channel = new RequestChannel(transport);
+        let channel;
+        try {
+            channel = new RequestChannel(transport);
+        } catch (error) {
+            transport.close?.();
+            throw error;
+        }
+        this.#channel = channel;
         const heartbeat = this.#options.heartbeat;
         clearInterval(this.#heartbeat);
         if (heartbeat)
-            this.#heartbeat = setInterval(() => this.#channel?.request(heartbeat.method, {}).catch(() => {}),
+            this.#heartbeat = setInterval(() => {
+                if (this.#channel === channel) channel.request(heartbeat.method, {}).catch(() => {});
+            },
                 heartbeat.intervalMs);
-        return transport;
+        return {transport, channel};
+    }
+
+    #discard(channel) {
+        clearInterval(this.#heartbeat);
+        this.#heartbeat = null;
+        channel.dispose('Connection closed');
     }
 }

@@ -87,6 +87,7 @@ export class TerminalPanel {
         this.#call('terminal.open', {cols: this.#terminal.cols, rows: this.#terminal.rows}, {
             signal: current.abort.signal,
             onEvent: event => {
+                if (this.#session !== current) return;
                 if (event.type === 'opened') current.id = event.payload.id;
                 if (event.type === 'output') this.#terminal.write(decode(event.payload.data));
             },
@@ -94,6 +95,8 @@ export class TerminalPanel {
             if (this.#session !== current) return;
             this.#terminal.write(`\r\n\x1b[2m[process exited with code ${result.exit_code}; press Restart]\x1b[0m\r\n`);
             this.#session = null;
-        }).catch(() => {});
+        }).catch(() => {
+            if (this.#session === current) this.#session = null;
+        });
     }
 }

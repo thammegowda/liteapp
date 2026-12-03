@@ -40,19 +40,21 @@ public:
 
     // Starts a shell and returns its terminal ID. The shell gets an unblocked signal mask and TERM=xterm-256color.
     [[nodiscard]] Result<std::int64_t> open(TerminalSize size, TerminalCallbacks callbacks);
-    [[nodiscard]] Result<void> write(std::int64_t id, std::string_view data);
+    [[nodiscard]] Result<void> write(
+        std::int64_t id, std::string_view data, const std::function<bool()>& cancelled = {});
     [[nodiscard]] Result<void> resize(std::int64_t id, TerminalSize size);
     // Hangs up every shell and waits for their reader threads.
     void close_all();
 
 private:
     struct Pty;
+    struct Reader;
     std::shared_ptr<Pty> find(std::int64_t id);
 
     std::filesystem::path directory_;
     std::mutex mutex_;
     std::map<std::int64_t, std::shared_ptr<Pty>> terminals_;
-    std::vector<std::jthread> threads_;
+    std::vector<std::unique_ptr<Reader>> readers_;
     std::atomic<std::int64_t> next_id_{0};
     std::atomic<bool> stopping_{false};
 };

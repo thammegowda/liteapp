@@ -4,6 +4,7 @@
 
 #include <charconv>
 #include <cstdint>
+#include <mutex>
 #include <string_view>
 #include <utility>
 
@@ -116,35 +117,52 @@ void WorkspaceServices::register_methods(ServiceRouter& router) {
         if (!git_) return std::unexpected(Error{"unsupported", "the workspace is not a Git repository"});
         auto path = workspace_.normalize(text(context.payload(), "path"), false);
         if (!path) return std::unexpected(path.error());
-        auto old = git_->head_text(*path);
+        auto old = git_->head_text_checked(*path);
+        if (!old) return std::unexpected(old.error());
         auto current = workspace_.read(*path);
         if (!current && current.error().code != "io") return std::unexpected(current.error());
         return Json{{"path", *path},
-                    {"old", old.value_or("")},
-                    {"old_exists", old.has_value()},
+                    {"old", old->value_or("")},
+                    {"old_exists", old->has_value()},
                     {"new", current ? current->content : std::string{}},
                     {"new_exists", current.has_value()},
                     {"modified_ns", timestamp(current ? current->modified_ns : 0)}};
     });
     if (!terminals_) return;
     router.register_async_method("terminal.open", [this](ServiceContext& context, ServiceResponder responder) {
-        auto shared = std::make_shared<ServiceResponder>(std::move(responder));
+        struct SharedResponder {
+            explicit SharedResponder(ServiceResponder value) : responder{std::move(value)} {}
+            std::mutex mutex;
+            ServiceResponder responder;
+        };
+        auto shared = std::make_shared<SharedResponder>(std::move(responder));
+        std::unique_lock response_lock(shared->mutex);
         auto opened = terminals_->open(
             size(context.payload()),
             {.output = [shared](std::string_view data) {
-                 return shared->emit("output", {{"data", base64_encode(data)}});
+                 const std::lock_guard lock(shared->mutex);
+                 return shared->responder.emit("output", {{"data", base64_encode(data)}});
              },
-             .active = [shared] { return !shared->cancelled(); },
-             .exited = [shared](int code) { static_cast<void>(shared->complete({{"exit_code", code}})); }});
+             .active = [shared] {
+                 const std::lock_guard lock(shared->mutex);
+                 return !shared->responder.cancelled();
+             },
+             .exited = [shared](int code) {
+                 const std::lock_guard lock(shared->mutex);
+                 static_cast<void>(shared->responder.complete({{"exit_code", code}}));
+             }});
         if (!opened) {
-            static_cast<void>(shared->fail(opened.error()));
+            static_cast<void>(shared->responder.fail(opened.error()));
             return;
         }
-        static_cast<void>(shared->emit("opened", {{"id", *opened}}));
+        static_cast<void>(shared->responder.emit("opened", {{"id", *opened}}));
+        response_lock.unlock();
     });
     router.register_method("terminal.input", [this](ServiceContext& context) -> Result<Json> {
         const auto& payload = context.payload();
-        if (auto written = terminals_->write(payload.value("id", std::int64_t{-1}), text(payload, "data")); !written)
+        if (auto written = terminals_->write(
+                payload.value("id", std::int64_t{-1}), text(payload, "data"), [&context] { return context.cancelled(); });
+            !written)
             return std::unexpected(written.error());
         return Json::object();
     });

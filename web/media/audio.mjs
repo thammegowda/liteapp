@@ -58,7 +58,7 @@ export async function openPlayer({sampleRate} = {}) {
 
 // Linear-interpolation resampling of Float32 samples; returns the input unchanged when the rates match.
 export function resample(samples, sourceRate, targetRate) {
-    if (sourceRate === targetRate) return samples;
+    if (sourceRate === targetRate || samples.length === 0) return samples;
     const output = new Float32Array(Math.max(1, Math.floor(samples.length * targetRate / sourceRate)));
     const scale = sourceRate / targetRate;
     for (let index = 0; index < output.length; index++) {
