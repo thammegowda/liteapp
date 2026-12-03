@@ -1,7 +1,9 @@
 name: LiteApp CI
 
 on:
+  # PR branches are covered by pull_request; also running on their pushes would duplicate every job.
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 

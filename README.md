@@ -169,15 +169,19 @@ Use the `sanitize` preset on Linux/macOS to run with AddressSanitizer and Undefi
 Or use the `Makefile`, which mirrors CI. If `libs/json` and `libs/googletest` are missing, it clones the pinned revisions:
 
 ```sh
-make test            # C++ (debug preset) + browser tests; needs Node >= 20
-make test-sanitize   # C++ suite with ASan/UBSan
+make test            # C++ and browser tests, example builds, and ASan/UBSan; needs Node >= 20
+make test-sanitize   # Run the C++ suite with ASan/UBSan separately
 make test NODE=/path/to/node   # override the Node binary
 ```
 
+`make test` runs ASan/UBSan on Linux and macOS and builds the IDE example on
+POSIX platforms. Leak detection is enabled on Linux; Apple's ASan does not
+support it.
+
 The `LiteApp CI` workflow runs the complete C++ and browser suites on Linux,
 macOS, and Windows, repeats the C++ suite with ASan/UBSan on Linux, builds the
-self-contained dual-host skeleton, and uploads one runnable skeleton artifact
-per native platform.
+self-contained dual-host skeleton and IDE example (the latter on POSIX), and
+uploads one runnable skeleton artifact per native platform.
 
 Apps may opt into `LITEAPP_PORTABLE_RUNTIME` and call `liteapp_portable_runtime(target)` for executable packaging. Linux statically bundles the C++ and compiler runtimes while retaining the system glibc loader and libraries for security updates; a post-link allowlist rejects other shared dependencies. Windows uses the static MinGW runtime. Unsupported platforms fail configuration instead of silently producing a partially portable binary.
 

@@ -67,6 +67,16 @@ std::shared_ptr<Terminals::Pty> Terminals::find(std::int64_t id) {
 
 #if defined(LITEAPP_TERMINAL_POSIX)
 
+namespace {
+
+// The shell may not have called setsid() yet, so signal both the leader and its process group.
+void signal_terminal(pid_t pid, int signal) {
+    ::kill(pid, signal);
+    ::kill(-pid, signal);
+}
+
+} // namespace
+
 Result<std::int64_t> Terminals::open(TerminalSize size, TerminalCallbacks callbacks) {
     std::vector<std::unique_ptr<Reader>> finished;
     {
@@ -133,38 +143,33 @@ Result<std::int64_t> Terminals::open(TerminalSize size, TerminalCallbacks callba
             if (count <= 0) break;
             if (callbacks.output && !callbacks.output({buffer.data(), static_cast<std::size_t>(count)})) break;
         }
-        ::kill(-pty->pid, SIGHUP);
-        siginfo_t exited{};
-        bool leader_exited = false;
-        for (int attempt = 0; attempt < 20; ++attempt) {
-            const auto result = ::waitid(P_PID, static_cast<id_t>(pty->pid), &exited, WEXITED | WNOHANG | WNOWAIT);
-            if (result == 0) {
-                if (exited.si_pid != 0) {
-                    leader_exited = true;
-                    break;
-                }
-            } else if (errno != EINTR) {
-                break;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        }
-        if (!leader_exited) {
-            ::kill(-pty->pid, SIGKILL);
-            while (::waitid(P_PID, static_cast<id_t>(pty->pid), &exited, WEXITED | WNOWAIT) < 0 && errno == EINTR) {
-            }
-        }
-        int status = 0;
-        {
-            const std::lock_guard lock(mutex_);
-            terminals_.erase(id);
-        }
-        pid_t reaped = -1;
-        do {
-            reaped = ::waitpid(pty->pid, &status, 0);
-        } while (reaped < 0 && errno == EINTR);
+        // Close the master first: on macOS an exiting session leader blocks until its terminal output drains, so
+        // waiting before the close can hang forever.
         {
             const std::lock_guard writer(pty->write_mutex);
             ::close(std::exchange(pty->fd, -1));
+        }
+        signal_terminal(pty->pid, SIGHUP);
+        // Reap and unregister under the registry lock so close_all() never signals a reused PID.
+        int status = 0;
+        pid_t reaped = 0;
+        const auto kill_after = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        bool killed = false;
+        for (;;) {
+            {
+                const std::lock_guard lock(mutex_);
+                reaped = ::waitpid(pty->pid, &status, WNOHANG);
+                if (reaped < 0 && errno == EINTR) continue;
+                if (reaped != 0) {
+                    terminals_.erase(id);
+                    break;
+                }
+            }
+            if (!killed && std::chrono::steady_clock::now() >= kill_after) {
+                signal_terminal(pty->pid, SIGKILL);
+                killed = true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
         if (callbacks.exited) callbacks.exited(reaped < 0 ? -1 : WIFEXITED(status) ? WEXITSTATUS(status) : -1);
         finished_flag->store(true);
@@ -219,7 +224,7 @@ void Terminals::close_all() {
     {
         const std::lock_guard lock(mutex_);
         stopping_ = true;
-        for (const auto& [id, pty] : terminals_) ::kill(-pty->pid, SIGHUP);
+        for (const auto& [id, pty] : terminals_) signal_terminal(pty->pid, SIGHUP);
         readers.swap(readers_);
     }
     readers.clear();
