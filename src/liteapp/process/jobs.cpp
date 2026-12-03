@@ -290,7 +290,7 @@ Result<void> PosixJobs::refresh(Job& job) {
         }
         if (job.capture->log_limit.load()) {
             job.log_limit = true;
-            return reap(job);
+            if (!job.exit_code) return reap(job);
         }
     }
     if (job.exit_code) return {};

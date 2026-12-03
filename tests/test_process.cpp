@@ -195,6 +195,12 @@ TEST(FrameworkProcess, EnforcesLogLimitWithoutPollingOutput) {
     ASSERT_TRUE(stopped) << "a job must be capped even if no caller reads its output";
     EXPECT_FALSE(stopped->running());
     EXPECT_LE(stopped->log_bytes, options.max_log_bytes);
+
+    // Subsequent refreshes and starts must not re-reap the already-exited log-limited job.
+    auto follow_up = jobs.start({.arguments = {"/bin/sh", "-c", "printf ok"}});
+    ASSERT_TRUE(follow_up) << follow_up.error().message;
+    auto listed = jobs.list();
+    ASSERT_TRUE(listed) << listed.error().message;
 }
 
 #endif
