@@ -9,10 +9,11 @@
 
 #include "liteapp/process/child_groups.h"
 #include "liteapp/process/jobs.h"
-#include "liteapp/core/posix.h"
 #include "support.h"
 
 #if defined(__unix__) || defined(__APPLE__)
+
+#include "liteapp/core/posix.h"
 
 #include <signal.h>
 #include <sys/wait.h>

@@ -142,7 +142,7 @@ Result<std::int64_t> Terminals::open(TerminalSize size, TerminalCallbacks callba
             ::waitpid(pty->pid, &status, 0);
         }
         {
-            const std::lock_guard registry(mutex_);
+            const std::lock_guard lock(mutex_);
             terminals_.erase(id);
         }
         {
