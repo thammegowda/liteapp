@@ -4,6 +4,38 @@ import * as cm from '../libs/codemirror/codemirror.mjs';
 
 let nextTabId = 0;
 
+const IMAGE_MIME = {
+    png: 'image/png',
+    jpg: 'image/jpeg',
+    jpeg: 'image/jpeg',
+    gif: 'image/gif',
+    webp: 'image/webp',
+    bmp: 'image/bmp',
+    ico: 'image/x-icon',
+    avif: 'image/avif',
+    svg: 'image/svg+xml',
+};
+
+function imageMime(path) {
+    const name = path.split('/').pop().toLowerCase();
+    const dot = name.lastIndexOf('.');
+    return dot > 0 ? IMAGE_MIME[name.slice(dot + 1)] ?? null : null;
+}
+
+function formatBytes(bytes) {
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function encodeUtf8Base64(text) {
+    const bytes = new TextEncoder().encode(text);
+    let binary = '';
+    for (let i = 0; i < bytes.length; i += 0x8000)
+        binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    return btoa(binary);
+}
+
 function language(path) {
     const name = path.split('/').pop().toLowerCase();
     const extension = name.includes('.') ? name.split('.').pop() : name;
@@ -14,7 +46,7 @@ function language(path) {
         tsx: () => cm.javascript({jsx: true, typescript: true}), py: () => cm.python(), json: () => cm.json(),
         c: () => cm.cpp(), h: () => cm.cpp(), cc: () => cm.cpp(), cpp: () => cm.cpp(), hpp: () => cm.cpp(),
         cu: () => cm.cpp(), cuh: () => cm.cpp(), mm: () => cm.cpp(), m: () => cm.cpp(), md: () => cm.markdown(),
-        html: () => cm.html(), htm: () => cm.html(), css: () => cm.css(), yaml: () => cm.yaml(),
+        html: () => cm.html(), htm: () => cm.html(), svg: () => cm.html(), css: () => cm.css(), yaml: () => cm.yaml(),
         yml: () => cm.yaml(), rs: () => cm.rust(), go: () => cm.go(), sh: stream(cm.shell), bash: stream(cm.shell),
         toml: stream(cm.toml), cmake: stream(cm.cmake), 'cmakelists.txt': stream(cm.cmake),
     };
@@ -83,6 +115,12 @@ export class Editor {
         body.className = 'editor-body';
         element.append(body);
         this.#show(tab);
+        const mime = imageMime(path);
+        if (mime && mime !== 'image/svg+xml') {
+            await this.#openRasterImage(tab, body, mime);
+            this.#render();
+            return;
+        }
         try {
             const file = await this.#call('fs.read', {path});
             tab.saved = file.content;
@@ -96,16 +134,112 @@ export class Editor {
                         cm.keymap.of([{
                             key: 'Mod-s', preventDefault: true, run: () => { this.save(tab); return true; },
                         }]),
-                        cm.EditorView.updateListener.of(update => { if (update.docChanged) this.#render(); }),
+                        cm.EditorView.updateListener.of(update => {
+                            if (update.docChanged) {
+                                if (tab.svgPreview && !tab.svgPreview.body.hidden) this.#updateSvgPreview(tab);
+                                this.#render();
+                            }
+                        }),
                     ],
                 }),
             }));
-            tab.view.focus();
+            if (mime === 'image/svg+xml') this.#attachSvgPreview(tab, body);
+            else tab.view.focus();
         } catch (error) {
             body.textContent = error.code === 'binary' ? 'This is a binary file.' : `Cannot open: ${error.message}`;
             body.className = 'editor-body empty';
         }
         this.#render();
+    }
+
+    async #openRasterImage(tab, body, mime) {
+        try {
+            const file = await this.#call('fs.read_binary', {path: tab.path});
+            const meta = document.createElement('span');
+            meta.className = 'pane-label';
+            const toggle = document.createElement('button');
+            toggle.className = 'ghost small';
+            toggle.type = 'button';
+            toggle.textContent = 'Actual size';
+            const img = document.createElement('img');
+            img.className = 'media-image';
+            img.alt = tab.path;
+            body.className = 'editor-body media';
+            body.replaceChildren(img);
+            tab.header.append(meta, toggle);
+            tab.image = {mime, body, img, meta, toggle, size: file.size};
+            toggle.addEventListener('click', () => {
+                const actual = body.classList.toggle('actual-size');
+                toggle.textContent = actual ? 'Fit' : 'Actual size';
+            });
+            this.#setImageSource(tab.image, `data:${mime};base64,${file.content_base64}`, file.size);
+        } catch (error) {
+            body.textContent = `Cannot open: ${error.message}`;
+            body.className = 'editor-body empty';
+        }
+    }
+
+    #setImageSource(image, src, size) {
+        image.size = size;
+        if (!image.img.isConnected) {
+            image.body.className = 'editor-body media';
+            image.body.replaceChildren(image.img);
+        }
+        const type = image.mime.split('/')[1].replace('+xml', '').replace('x-icon', 'ico').toUpperCase();
+        image.meta.textContent = `${formatBytes(size)} · ${type}`;
+        image.img.onload = () => {
+            const dims = image.img.naturalWidth && image.img.naturalHeight
+                ? `${image.img.naturalWidth} × ${image.img.naturalHeight} · ` : '';
+            image.meta.textContent = `${dims}${formatBytes(image.size)} · ${type}`;
+        };
+        image.img.onerror = () => {
+            image.body.className = 'editor-body empty';
+            image.body.textContent = 'Cannot preview image.';
+        };
+        image.img.src = src;
+    }
+
+    #attachSvgPreview(tab, editorBody) {
+        const container = document.createElement('div');
+        container.className = 'editor-body media';
+        const img = document.createElement('img');
+        img.className = 'media-image';
+        img.alt = tab.path;
+        container.append(img);
+        tab.element.append(container);
+
+        const meta = document.createElement('span');
+        meta.className = 'pane-label';
+        const zoom = document.createElement('button');
+        zoom.className = 'ghost small';
+        zoom.type = 'button';
+        zoom.textContent = 'Actual size';
+        zoom.addEventListener('click', () => {
+            const actual = container.classList.toggle('actual-size');
+            zoom.textContent = actual ? 'Fit' : 'Actual size';
+        });
+        const mode = document.createElement('button');
+        mode.className = 'ghost small';
+        mode.type = 'button';
+        mode.textContent = 'Source';
+        tab.svgPreview = {mime: 'image/svg+xml', body: container, img, meta, zoom, mode, editorBody, size: 0};
+        const showPreview = preview => {
+            container.hidden = !preview;
+            editorBody.hidden = preview;
+            zoom.hidden = !preview;
+            mode.textContent = preview ? 'Source' : 'Preview';
+            if (preview) this.#updateSvgPreview(tab);
+            else tab.view.focus();
+        };
+        mode.addEventListener('click', () => showPreview(container.hidden));
+        tab.header.append(meta, zoom, mode);
+        showPreview(true);
+    }
+
+    #updateSvgPreview(tab) {
+        const text = tab.view.state.doc.toString();
+        const bytes = new TextEncoder().encode(text).length;
+        this.#setImageSource(tab.svgPreview, `data:image/svg+xml;base64,${encodeUtf8Base64(text)}`, bytes);
     }
 
     async save(tab = this.#active, overwrite = false) {
@@ -329,6 +463,16 @@ export class Editor {
     }
 
     async #reload(tab, force = false) {
+        if (tab.image) {
+            try {
+                const file = await this.#call('fs.read_binary', {path: tab.path});
+                this.#setImageSource(tab.image, `data:${tab.image.mime};base64,${file.content_base64}`, file.size);
+                this.#message(tab, '');
+            } catch {
+                this.#message(tab, 'The file was deleted or moved.');
+            }
+            return;
+        }
         if (!tab.view) return;
         if (this.#dirty(tab) && !force) {
             this.#message(tab, 'Changed on disk.',

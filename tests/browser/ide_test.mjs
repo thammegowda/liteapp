@@ -299,6 +299,47 @@ test('editor tabs are focusable and reload preserves edits made during the read'
     assert.equal(view.state.doc.toString(), 'typed while reading');
 });
 
+test('editor previews raster images via fs.read_binary and toggles SVG preview/source', async () => {
+    const {api} = fakeCodeMirror();
+    const source = (await readFile(new URL('../../web/ide/editor.mjs', import.meta.url), 'utf8'))
+        .replace("import * as cm from '../libs/codemirror/codemirror.mjs';", '')
+        .replace('export class Editor', 'class Editor');
+    const Editor = new Function('cm', 'document', 'addEventListener', `\n${source}\nreturn Editor;`)(
+        api, document, () => {},
+    );
+    let pngBase64 = 'iVBORw0KGgo=';
+    const tabs = new MockElement(), area = new MockElement();
+    const editor = new Editor({
+        call: async (method, {path}) => {
+            if (method === 'fs.read_binary' && path === 'shot.png')
+                return {path, content_base64: pngBase64, size: 8};
+            if (method === 'fs.read' && path === 'icon.svg')
+                return {path, content: '<svg xmlns="http://www.w3.org/2000/svg"></svg>', modified_ns: '1'};
+            throw new Error(`Unexpected call: ${method} ${path}`);
+        },
+        tabs, area, theme: {dark: false, onChange() {}},
+    });
+    await editor.openFile('shot.png');
+    const pngImg = area.children[0].querySelector('.media-image');
+    assert.ok(pngImg, 'expected an <img> element for shot.png');
+    assert.equal(pngImg.src, 'data:image/png;base64,iVBORw0KGgo=');
+    // Live reload updates the image source when the file changes on disk.
+    pngBase64 = 'AAAA';
+    editor.filesChanged(['shot.png']);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(pngImg.src, 'data:image/png;base64,AAAA');
+
+    await editor.openFile('icon.svg');
+    const svgPane = area.children[1];
+    const svgImg = svgPane.querySelector('.media-image');
+    assert.ok(svgImg, 'expected an <img> element for icon.svg');
+    assert.ok(svgImg.src.startsWith('data:image/svg+xml;base64,'));
+    const modeButton = svgPane.querySelector('.pane-header').children.find(child => child.textContent === 'Source');
+    assert.ok(modeButton, 'expected Source toggle button for SVG');
+    modeButton.dispatch('click');
+    assert.equal(modeButton.textContent, 'Preview');
+});
+
 test('terminal retries failed opens without allowing stale failures to clear the current session', async () => {
     const source = (await readFile(new URL('../../web/ide/terminal.mjs', import.meta.url), 'utf8'))
         .replace("import {Terminal} from '../libs/xterm/xterm.mjs';", '')
