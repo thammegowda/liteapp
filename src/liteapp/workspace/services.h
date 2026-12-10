@@ -17,12 +17,14 @@ struct ServiceOptions {
     // Called after a client writes a file through fs.write, e.g. to publish a "files_changed" event.
     std::function<void(const std::vector<std::string>& paths)> files_written;
     bool terminals{true};
+    std::size_t max_binary_bytes{16U * 1024U * 1024U};
 };
 
 // The IDE back end for one workspace, as service methods:
 //
 //   fs.list {path}                    -> {entries: [{name, kind: "file"|"directory"|"other", size}]}
 //   fs.read {path}                    -> {path, content, modified_ns}
+//   fs.read_binary {path}             -> {path, content_base64, size}  (binary assets such as images)
 //   fs.write {path, content, modified_ns?} -> {path, modified_ns}   (modified_ns 0 creates; mismatch: "conflict")
 //     modified_ns is a decimal string: nanosecond times exceed JavaScript's exact integers.
 //   fs.mkdir {path}                   -> {path}

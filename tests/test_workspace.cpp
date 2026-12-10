@@ -345,6 +345,13 @@ TEST(FrameworkWorkspace, ServesFilesGitAndTerminals) {
     EXPECT_EQ(client.wait("conflict")["payload"]["code"], "conflict");
     client.send("list", "fs.list", {{"path", ""}});
     EXPECT_EQ(client.wait("list")["payload"]["entries"][0]["name"], "a.txt");
+    const std::string png_bytes("\x89PNG\r\n\x1a\n\x00\x01", 10);
+    write_file(directory.path / "shot.png", png_bytes);
+    client.send("read-bin", "fs.read_binary", {{"path", "shot.png"}});
+    const auto bin = client.wait("read-bin");
+    ASSERT_EQ(bin.value("type", ""), "completed") << bin.dump();
+    EXPECT_EQ(bin["payload"]["size"], png_bytes.size());
+    EXPECT_EQ(bin["payload"]["content_base64"], liteapp::base64_encode(png_bytes));
     client.send("status", "git.status");
     EXPECT_EQ(client.wait("status")["payload"]["repository"], false);
 

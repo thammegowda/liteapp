@@ -86,6 +86,13 @@ void WorkspaceServices::register_methods(ServiceRouter& router) {
         return Json{
             {"path", *path}, {"content", std::move(file->content)}, {"modified_ns", timestamp(file->modified_ns)}};
     });
+    router.register_method("fs.read_binary", [this](ServiceContext& context) -> Result<Json> {
+        auto path = workspace_.normalize(text(context.payload(), "path"), false);
+        if (!path) return std::unexpected(path.error());
+        auto bytes = workspace_.read_bytes(*path, options_.max_binary_bytes);
+        if (!bytes) return std::unexpected(bytes.error());
+        return Json{{"path", *path}, {"content_base64", base64_encode(*bytes)}, {"size", bytes->size()}};
+    });
     router.register_method("fs.write", [this](ServiceContext& context) -> Result<Json> {
         const auto& payload = context.payload();
         auto path = workspace_.normalize(text(payload, "path"), false);
